@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Coffee, HardDrive, Info, Monitor, Moon, Power, RefreshCw, ShieldAlert } from "lucide-react";
 import { BRANDING } from "../config/branding";
-import type { DisplayConfig, MonitorInfo, SystemOverview } from "../types/api";
+import type { DisplayConfig, MonitorInfo, OverlayPosition, SystemOverview } from "../types/api";
 
 interface SettingsPageProps {
   overview: SystemOverview | null;
@@ -34,14 +34,35 @@ export function SettingsPage({
   const [overlayMon, setOverlayMon] = useState<string>(
     overview?.display_config.overlay_monitor_id ?? ""
   );
+  const [overlayPos, setOverlayPos] = useState<OverlayPosition>(
+    overview?.display_config.overlay_position ?? "top_center"
+  );
   const [autostart, setAutostart] = useState<boolean>(false);
   const [savingDisplays, setSavingDisplays] = useState(false);
+  const initializedDisplaysRef = useRef(false);
+
+  const savedControl = overview?.display_config.control_monitor_id ?? "";
+  const savedTv = overview?.display_config.tv_monitor_id ?? "";
+  const savedOverlay = overview?.display_config.overlay_monitor_id ?? "";
+  const savedPos: OverlayPosition = overview?.display_config.overlay_position ?? "top_center";
+
+  const hasUnsavedDisplays =
+    controlMon !== savedControl ||
+    tvMon !== savedTv ||
+    overlayMon !== savedOverlay ||
+    overlayPos !== savedPos;
 
   useEffect(() => {
-    setControlMon(overview?.display_config.control_monitor_id ?? "");
-    setTvMon(overview?.display_config.tv_monitor_id ?? "");
-    setOverlayMon(overview?.display_config.overlay_monitor_id ?? "");
-  }, [overview?.display_config]);
+    if (!overview?.display_config) return;
+    // Inicializar una sola vez al cargar para nunca pisar cambios sin guardar durante la vista previa
+    if (!initializedDisplaysRef.current) {
+      initializedDisplaysRef.current = true;
+      setControlMon(savedControl);
+      setTvMon(savedTv);
+      setOverlayMon(savedOverlay);
+      setOverlayPos(savedPos);
+    }
+  }, [overview?.display_config, savedControl, savedTv, savedOverlay, savedPos]);
 
   useEffect(() => {
     // Consultar estado de autostart si corre dentro de Tauri v2
@@ -83,6 +104,7 @@ export function SettingsPage({
         control_monitor_id: controlMon || null,
         tv_monitor_id: tvMon || null,
         overlay_monitor_id: overlayMon || null,
+        overlay_position: overlayPos,
       });
       onNotice("Configuración de pantallas guardada.");
     } finally {
@@ -109,7 +131,14 @@ export function SettingsPage({
               <Monitor className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-lg font-semibold text-text-primary">Pantallas (Multi-Monitor)</h2>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-lg font-semibold text-text-primary">Pantallas (Multi-Monitor)</h2>
+                {hasUnsavedDisplays && (
+                  <span className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                    Cambios sin guardar
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-text-muted">
                 Ideal para modo &ldquo;Ampliar pantalla&rdquo; en Windows: controlá en la notebook y reproducí en la TV.
               </p>
@@ -147,7 +176,7 @@ export function SettingsPage({
           ))}
         </div>
 
-        <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-text-secondary">
               Monitor de Control ({BRANDING.appName})
@@ -186,7 +215,7 @@ export function SettingsPage({
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-text-secondary">
-              Monitor Overlay de Voz (Fase 2)
+              Monitor del overlay de voz
             </label>
             <select
               value={overlayMon}
@@ -201,9 +230,39 @@ export function SettingsPage({
               ))}
             </select>
           </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-text-secondary">
+              Posición del overlay
+            </label>
+            <select
+              value={overlayPos}
+              onChange={(e) => setOverlayPos(e.target.value as OverlayPosition)}
+              className="w-full rounded-xl border border-border bg-canvas px-3 py-2.5 text-sm text-text-primary outline-none focus:border-accent"
+            >
+              <option value="top_center">Arriba al centro (recomendado)</option>
+              <option value="bottom_center">Abajo al centro</option>
+              <option value="top_right">Arriba a la derecha</option>
+              <option value="bottom_right">Abajo a la derecha</option>
+            </select>
+          </div>
         </div>
 
-        <div className="mt-4 flex justify-end">
+        <div className="mt-4 flex flex-wrap justify-end gap-2.5">
+          <button
+            type="button"
+            onClick={async () => {
+              const { api } = await import("../services/api");
+              await api.testOverlayPosition({
+                monitor_id: overlayMon || tvMon || null,
+                overlay_position: overlayPos,
+              });
+              onNotice("Mostrando vista previa del overlay por 3 segundos...");
+            }}
+            className="rounded-xl border border-border bg-canvas px-4 py-2.5 text-sm font-medium text-text-secondary transition hover:border-accent/60 hover:text-text-primary"
+          >
+            Probar posición del overlay
+          </button>
           <button
             type="button"
             disabled={savingDisplays}
@@ -254,7 +313,7 @@ export function SettingsPage({
           <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-4 py-3">
             <div>
               <p className="text-sm font-medium text-text-primary">
-                Mantener pantalla encendida (<code>ES_DISPLAY_REQUIRED</code>)
+                Mantener pantalla encendida
               </p>
               <p className="text-xs text-text-muted">
                 Evita que se apague la pantalla o la salida HDMI hacia la TV.

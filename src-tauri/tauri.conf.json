@@ -22,6 +22,22 @@
         "center": true,
         "backgroundColor": "#0B1220",
         "additionalBrowserArgs": "--disable-features=HardwareMediaKeyHandling"
+      },
+      {
+        "label": "voice-overlay",
+        "title": "Sitges Home Voz",
+        "url": "/overlay.html",
+        "width": 520,
+        "height": 180,
+        "alwaysOnTop": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "focusable": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false,
+        "additionalBrowserArgs": "--disable-features=HardwareMediaKeyHandling"
       }
     ],
     "security": {

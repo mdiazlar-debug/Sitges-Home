@@ -1,13 +1,23 @@
 import type {
+  AIProviderInfo,
+  AIProvidersResponse,
   AuthStatus,
   DisplayConfig,
   FixtureInfo,
   KeepAwakeStatus,
   LauncherApp,
   LauncherAppPayload,
+  MediaSessionInfo,
+  MicrophoneInfo,
   MonitorInfo,
+  RouterTestResult,
   SystemOverview,
+  TtsVoicesResponse,
+  VoiceConfig,
+  VoiceModelInfo,
+  VoiceStatus,
   VolumeStatus,
+  WakeWordValidation,
 } from "../types/api";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8765";
@@ -83,13 +93,115 @@ export const api = {
       { method: "POST" }
     ),
 
-  // Media keys
+  // Media keys + Windows SMTC
+  getMediaSession: () => request<MediaSessionInfo>("/api/fixtures/media_keys/session"),
   sendMediaAction: (
     action: "play_pause" | "next" | "previous" | "stop" | "mute" | "seek_backward" | "seek_forward"
   ) =>
-    request<{ ok: boolean; action: string }>("/api/fixtures/media_keys/action", {
+    request<{ ok: boolean; action: string; method?: string; error?: string }>(
+      "/api/fixtures/media_keys/action",
+      {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      }
+    ),
+  sendMediaSeek: (seconds: number) =>
+    request<{ ok: boolean; seconds: number; method?: string; error?: string }>(
+      "/api/fixtures/media_keys/seek",
+      {
+        method: "POST",
+        body: JSON.stringify({ seconds }),
+      }
+    ),
+
+  // Phase 2: Models, Voice, TTS, Router & Multi-AI BYOK
+  listVoiceModels: () => request<{ models: VoiceModelInfo[]; models_dir: string }>("/api/voice/models"),
+  downloadVoiceModel: (modelId: string) =>
+    request<Record<string, unknown>>(`/api/voice/models/${modelId}/download`, { method: "POST" }),
+  cancelVoiceModel: (modelId: string) =>
+    request<Record<string, unknown>>(`/api/voice/models/${modelId}/cancel`, { method: "POST" }),
+  deleteVoiceModel: (modelId: string) =>
+    request<Record<string, unknown>>(`/api/voice/models/${modelId}`, { method: "DELETE" }),
+
+  getVoiceStatus: () => request<VoiceStatus>("/api/voice/status"),
+  listMicrophones: () => request<{ microphones: MicrophoneInfo[] }>("/api/voice/microphones"),
+  updateVoiceConfig: (updates: Partial<VoiceConfig>) =>
+    request<{ config: VoiceConfig; status: VoiceStatus }>("/api/voice/config", {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }),
+  validateWakeWord: (phrase: string) =>
+    request<WakeWordValidation>("/api/voice/validate-wake-word", {
       method: "POST",
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ phrase }),
+    }),
+  startVoice: () => request<{ ok: boolean; state?: string; error?: string }>("/api/voice/start", { method: "POST" }),
+  stopVoice: () => request<{ ok: boolean; state?: string }>("/api/voice/stop", { method: "POST" }),
+  startWakeTest: () => request<{ active: boolean; hits: number; target: number }>("/api/voice/wake-test/start", { method: "POST" }),
+  stopWakeTest: () => request<{ active: boolean; hits: number; target: number }>("/api/voice/wake-test/stop", { method: "POST" }),
+  pttStart: () => request<{ ok: boolean; recording: boolean }>("/api/voice/push-to-talk/start", { method: "POST" }),
+  pttStop: () =>
+    request<{ ok: boolean; transcript?: string; result?: RouterTestResult; error?: string }>(
+      "/api/voice/push-to-talk/stop",
+      { method: "POST" }
+    ),
+
+  getTtsVoices: () => request<TtsVoicesResponse>("/api/voice/tts/voices"),
+  testOverlayPosition: (payload?: { monitor_id?: string | null; overlay_position?: string | null }) =>
+    request<{ ok: boolean; auto_hide_seconds: number }>("/api/voice/overlay/test", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+  testTts: (payload: { text?: string; preset?: string; rate?: number }) =>
+    request<{ ok: boolean; voice?: string; rate?: string; error?: string }>("/api/voice/tts/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getRouterReference: () =>
+    request<{ commands: Array<{ category: string; examples: string[]; action: string }> }>(
+      "/api/router/reference"
+    ),
+  testRouter: (text: string, simulate = true) =>
+    request<RouterTestResult>("/api/router/test", {
+      method: "POST",
+      body: JSON.stringify({ text, simulate }),
+    }),
+  confirmShutdown: (confirmed: boolean) =>
+    request<RouterTestResult>("/api/router/confirm-shutdown", {
+      method: "POST",
+      body: JSON.stringify({ confirmed }),
+    }),
+
+  listAiProviders: () => request<AIProvidersResponse>("/api/ai/providers"),
+  updateAiProvider: (providerId: string, updates: Partial<AIProviderInfo>) =>
+    request<{ provider: AIProviderInfo }>(`/api/ai/providers/${providerId}`, {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }),
+  setAiProviderKey: (providerId: string, api_key: string) =>
+    request<{ ok: boolean; provider: AIProviderInfo }>(`/api/ai/providers/${providerId}/key`, {
+      method: "PUT",
+      body: JSON.stringify({ api_key }),
+    }),
+  deleteAiProviderKey: (providerId: string) =>
+    request<{ ok: boolean; provider: AIProviderInfo }>(`/api/ai/providers/${providerId}/key`, {
+      method: "DELETE",
+    }),
+  testAiProvider: (providerId: string) =>
+    request<{ ok: boolean; text?: string; error?: string; latency_ms?: number }>(
+      `/api/ai/providers/${providerId}/test`,
+      { method: "POST" }
+    ),
+  setDefaultAiProvider: (provider_id: string) =>
+    request<{ default_provider: string }>("/api/ai/default", {
+      method: "PUT",
+      body: JSON.stringify({ provider_id }),
+    }),
+  setAiPrefixes: (prefixes: string[]) =>
+    request<{ explicit_prefixes: string[] }>("/api/ai/prefixes", {
+      method: "PUT",
+      body: JSON.stringify({ prefixes }),
     }),
 
   // System PC

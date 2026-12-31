@@ -83,6 +83,14 @@ class OSAdapter(ABC):
         ...
 
     @abstractmethod
+    def get_media_session(self) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def seek_relative(self, seconds: int) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
     def launch_app_url(
         self,
         url: str,
@@ -390,6 +398,57 @@ class WindowsOSAdapter(OSAdapter):
             logger.exception("Error estableciendo mute=%s con pycaw", muted)
             raise RuntimeError(f"No se pudo cambiar el estado de silencio: {exc}") from exc
 
+    def duck_other_audio_sessions(self, factor: float = 0.25) -> list[tuple[int, float]]:
+        """Baja el volumen únicamente de otras sesiones de audio (excluyendo Sitges Home)."""
+        saved: list[tuple[int, float]] = []
+        my_pid = os.getpid()
+        with self._audio_lock:
+            try:
+                import comtypes
+                from pycaw.pycaw import AudioUtilities
+
+                comtypes.CoInitialize()
+                try:
+                    for sess in AudioUtilities.GetAllSessions():
+                        proc = getattr(sess, "Process", None)
+                        if proc is None or proc.pid == my_pid:
+                            continue
+                        vol = getattr(sess, "SimpleAudioVolume", None)
+                        if vol is None:
+                            continue
+                        cur = float(vol.GetMasterVolume())
+                        if cur > factor:
+                            saved.append((proc.pid, cur))
+                            vol.SetMasterVolume(max(0.05, min(1.0, cur * factor)), None)
+                finally:
+                    comtypes.CoUninitialize()
+            except Exception as exc:
+                logger.debug("Per-session ducking no disponible, usando fallback maestro: %s", exc)
+        return saved
+
+    def restore_ducked_audio_sessions(self, saved: list[tuple[int, float]]) -> None:
+        if not saved:
+            return
+        restore_map = dict(saved)
+        with self._audio_lock:
+            try:
+                import comtypes
+                from pycaw.pycaw import AudioUtilities
+
+                comtypes.CoInitialize()
+                try:
+                    for sess in AudioUtilities.GetAllSessions():
+                        proc = getattr(sess, "Process", None)
+                        if proc is None or proc.pid not in restore_map:
+                            continue
+                        vol = getattr(sess, "SimpleAudioVolume", None)
+                        if vol is not None:
+                            vol.SetMasterVolume(restore_map[proc.pid], None)
+                finally:
+                    comtypes.CoUninitialize()
+            except Exception as exc:
+                logger.debug("Error restaurando sesiones ducked: %s", exc)
+
     # --- Teclas multimedia con Win32 SendInput (KEYBDINPUT + KEYEVENTF_EXTENDEDKEY) ---
     # Nota técnica (Fase 2/3): para controlar sesiones multimedia activas y seek ±10s sin
     # depender del foco de ventana, se podrá integrar Windows SMTC
@@ -498,9 +557,279 @@ class WindowsOSAdapter(OSAdapter):
         err = ctypes.get_last_error() if not sent else 0
         return {"ok": bool(sent), "method": "WM_APPCOMMAND", "last_error": err}
 
+    # --- Windows SMTC (GlobalSystemMediaTransportControls) + fallback SendInput ---
+    def _run_smtc_coro(self, coro_fn):
+        """Ejecuta una corrutina WinRT SMTC en un event loop aislado y seguro para hilos."""
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _runner():
+            loop = asyncio.new_event_loop()
+            try:
+                asyncio.set_event_loop(loop)
+                return loop.run_until_complete(coro_fn())
+            finally:
+                loop.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_runner).result(timeout=4.0)
+
+    def _smtc_status_name(self, status_val: Any) -> str:
+        name = getattr(status_val, "name", None)
+        if name:
+            return name.title()
+        mapping = {0: "Closed", 1: "Opened", 2: "Changing", 3: "Stopped", 4: "Playing", 5: "Paused"}
+        try:
+            return mapping.get(int(status_val), "Unknown")
+        except Exception:
+            return "Unknown"
+
+    def get_media_session(self) -> dict[str, Any]:
+        empty = {
+            "available": False,
+            "active": False,
+            "app_id": None,
+            "title": None,
+            "artist": None,
+            "album": None,
+            "status": "None",
+            "position_seconds": None,
+            "duration_seconds": None,
+            "capabilities": {
+                "can_play_pause": False,
+                "can_next": False,
+                "can_previous": False,
+                "can_stop": False,
+                "can_seek": False,
+            },
+            "sessions_count": 0,
+        }
+        try:
+            from winrt.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+            )
+        except Exception as exc:
+            empty["error"] = f"WinRT SMTC no disponible: {exc}"
+            return empty
+
+        async def _query():
+            manager = await MediaManager.request_async()
+            sessions = list(manager.get_sessions())
+            current = manager.get_current_session() or (sessions[0] if sessions else None)
+            if current is None:
+                return {**empty, "available": True, "sessions_count": len(sessions)}
+
+            playback = current.get_playback_info()
+            controls = playback.controls if playback else None
+            timeline = current.get_timeline_properties()
+
+            title = artist = album = None
+            try:
+                props = await current.try_get_media_properties_async()
+                if props:
+                    title = props.title or None
+                    artist = props.artist or None
+                    album = props.album_title or None
+            except Exception:
+                pass
+
+            pos_sec = dur_sec = None
+            has_timeline = False
+            if timeline is not None:
+                try:
+                    pos_td = timeline.position
+                    end_td = timeline.end_time
+                    pos_sec = round(pos_td.total_seconds(), 1) if hasattr(pos_td, "total_seconds") else round(pos_td.duration / 10_000_000, 1)
+                    dur_sec = round(end_td.total_seconds(), 1) if hasattr(end_td, "total_seconds") else round(end_td.duration / 10_000_000, 1)
+                    has_timeline = dur_sec is not None and dur_sec > 0
+                except Exception:
+                    pass
+
+            can_play_pause = bool(
+                controls
+                and (
+                    getattr(controls, "is_play_pause_toggle_enabled", False)
+                    or getattr(controls, "is_play_enabled", False)
+                    or getattr(controls, "is_pause_enabled", False)
+                )
+            )
+            can_next = bool(controls and getattr(controls, "is_next_enabled", False))
+            can_previous = bool(controls and getattr(controls, "is_previous_enabled", False))
+            can_stop = bool(controls and getattr(controls, "is_stop_enabled", False))
+            can_seek = bool(controls and getattr(controls, "is_playback_position_enabled", False) and has_timeline)
+
+            return {
+                "available": True,
+                "active": True,
+                "app_id": current.source_app_user_model_id or None,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "status": self._smtc_status_name(playback.playback_status if playback else None),
+                "position_seconds": pos_sec,
+                "duration_seconds": dur_sec,
+                "capabilities": {
+                    "can_play_pause": can_play_pause,
+                    "can_next": can_next,
+                    "can_previous": can_previous,
+                    "can_stop": can_stop,
+                    "can_seek": can_seek,
+                },
+                "sessions_count": len(sessions),
+            }
+
+        try:
+            return self._run_smtc_coro(_query)
+        except Exception as exc:
+            logger.warning("Error consultando Windows SMTC: %s", exc)
+            empty["error"] = str(exc)
+            return empty
+
+    def _try_smtc_action(self, action: str) -> dict[str, Any] | None:
+        try:
+            from winrt.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+            )
+        except Exception:
+            return None
+
+        async def _exec():
+            manager = await MediaManager.request_async()
+            sessions = list(manager.get_sessions())
+            current = manager.get_current_session() or (sessions[0] if sessions else None)
+            if current is None:
+                return None
+
+            ok = False
+            if action == "play_pause":
+                ok = bool(await current.try_toggle_play_pause_async())
+            elif action == "play":
+                ok = bool(await current.try_play_async())
+            elif action == "pause":
+                ok = bool(await current.try_pause_async())
+            elif action == "next":
+                ok = bool(await current.try_skip_next_async())
+            elif action == "previous":
+                ok = bool(await current.try_skip_previous_async())
+            elif action == "stop":
+                ok = bool(await current.try_stop_async())
+            else:
+                return None
+
+            if ok:
+                return {
+                    "ok": True,
+                    "action": action,
+                    "method": "SMTC",
+                    "app_id": current.source_app_user_model_id or None,
+                }
+            return None
+
+        try:
+            return self._run_smtc_coro(_exec)
+        except Exception as exc:
+            logger.debug("SMTC action '%s' falló, usando fallback SendInput: %s", action, exc)
+            return None
+
+    def seek_relative(self, seconds: int) -> dict[str, Any]:
+        """Salto relativo ±N segundos usando exclusivamente Windows SMTC (nunca roba foco)."""
+        try:
+            from winrt.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "action": "seek_relative",
+                "seconds": seconds,
+                "method": "SMTC",
+                "error": f"Windows SMTC no está disponible: {exc}",
+            }
+
+        async def _seek():
+            manager = await MediaManager.request_async()
+            sessions = list(manager.get_sessions())
+            current = manager.get_current_session() or (sessions[0] if sessions else None)
+            if current is None:
+                return {
+                    "ok": False,
+                    "action": "seek_relative",
+                    "seconds": seconds,
+                    "method": "SMTC",
+                    "error": "No hay ninguna sesión multimedia activa en Windows.",
+                }
+
+            playback = current.get_playback_info()
+            controls = playback.controls if playback else None
+            timeline = current.get_timeline_properties()
+            can_seek = bool(controls and getattr(controls, "is_playback_position_enabled", False))
+            if not can_seek or timeline is None:
+                return {
+                    "ok": False,
+                    "action": "seek_relative",
+                    "seconds": seconds,
+                    "method": "SMTC",
+                    "app_id": current.source_app_user_model_id or None,
+                    "error": "El reproductor activo no soporta salto de tiempo (±10s) vía Windows SMTC.",
+                }
+
+            pos_td = timeline.position
+            end_td = timeline.end_time
+            pos_sec = pos_td.total_seconds() if hasattr(pos_td, "total_seconds") else pos_td.duration / 10_000_000
+            end_sec = end_td.total_seconds() if hasattr(end_td, "total_seconds") else end_td.duration / 10_000_000
+            if end_sec <= 0:
+                return {
+                    "ok": False,
+                    "action": "seek_relative",
+                    "seconds": seconds,
+                    "method": "SMTC",
+                    "app_id": current.source_app_user_model_id or None,
+                    "error": "La sesión multimedia actual no expone línea de tiempo válida.",
+                }
+
+            target_sec = max(0.0, min(end_sec, pos_sec + float(seconds)))
+            target_ticks = int(target_sec * 10_000_000)
+            ok = bool(await current.try_change_playback_position_async(target_ticks))
+            return {
+                "ok": ok,
+                "action": "seek_relative",
+                "seconds": seconds,
+                "method": "SMTC",
+                "app_id": current.source_app_user_model_id or None,
+                "position_seconds": round(target_sec, 1),
+                "duration_seconds": round(end_sec, 1),
+                "error": None if ok else "El reproductor rechazó el cambio de posición.",
+            }
+
+        try:
+            return self._run_smtc_coro(_seek)
+        except Exception as exc:
+            logger.warning("Error ejecutando SMTC seek_relative(%s): %s", seconds, exc)
+            return {
+                "ok": False,
+                "action": "seek_relative",
+                "seconds": seconds,
+                "method": "SMTC",
+                "error": f"Error en SMTC seek: {exc}",
+            }
+
     def send_media_key(self, action: str) -> dict[str, Any]:
+        # Seek ±10s exclusivamente vía SMTC (nunca enviar flechas a la ventana de Sitges Home)
+        if action == "seek_backward":
+            return self.seek_relative(-10)
+        if action == "seek_forward":
+            return self.seek_relative(10)
+
+        # Intentar Windows SMTC primero para acciones de transporte
+        if action in ("play_pause", "play", "pause", "next", "previous", "stop"):
+            smtc_res = self._try_smtc_action(action)
+            if smtc_res is not None and smtc_res.get("ok"):
+                return smtc_res
+
         global_media_map = {
             "play_pause": (VK_MEDIA_PLAY_PAUSE, 14),  # APPCOMMAND_MEDIA_PLAY_PAUSE
+            "play": (VK_MEDIA_PLAY_PAUSE, 14),
+            "pause": (VK_MEDIA_PLAY_PAUSE, 14),
             "next": (VK_MEDIA_NEXT_TRACK, 11),        # APPCOMMAND_MEDIA_NEXTTRACK
             "previous": (VK_MEDIA_PREV_TRACK, 12),    # APPCOMMAND_MEDIA_PREVIOUSTRACK
             "stop": (VK_MEDIA_STOP, 13),              # APPCOMMAND_MEDIA_STOP
@@ -523,28 +852,6 @@ class WindowsOSAdapter(OSAdapter):
                     "error": f"SendInput inyectó {res['inserted']}/2 eventos (last_error={res['last_error']})",
                 }
             return {**res, "action": action, "method": "SendInput"}
-
-        # Nota técnica Windows: no existe una tecla multimedia global de sistema para seek ±10s.
-        # Enviar VK_LEFT / VK_RIGHT solo afecta a la ventana actualmente enfocada.
-        # En Fase 2/3 se evaluará Windows SMTC (GlobalSystemMediaTransportControls) / androidtvremote2.
-        if action in ("seek_backward", "seek_forward"):
-            vk = VK_LEFT if action == "seek_backward" else VK_RIGHT
-            r1 = self._send_vk(vk, extended=True)
-            time.sleep(0.04)
-            r2 = self._send_vk(vk, extended=True)
-            inserted = r1["inserted"] + r2["inserted"]
-            last_error = r1["last_error"] or r2["last_error"]
-            ok = r1["ok"] and r2["ok"]
-            return {
-                "ok": ok,
-                "action": action,
-                "method": "SendInput_focused_window",
-                "sizeof_input": r1["sizeof_input"],
-                "inserted": inserted,
-                "expected": 4,
-                "last_error": last_error,
-                "note": "Windows no tiene tecla global para ±10s; aplica solo cuando el reproductor tiene el foco.",
-            }
 
         return {"ok": False, "action": action, "error": f"Acción multimedia inválida: {action}"}
 
@@ -739,6 +1046,30 @@ class PosixStubOSAdapter(OSAdapter):
 
     def send_media_key(self, action: str) -> dict[str, Any]:
         return {"ok": True, "action": action, "method": "stub"}
+
+    def get_media_session(self) -> dict[str, Any]:
+        return {
+            "available": False,
+            "active": False,
+            "app_id": None,
+            "title": None,
+            "artist": None,
+            "album": None,
+            "status": "None",
+            "position_seconds": None,
+            "duration_seconds": None,
+            "capabilities": {
+                "can_play_pause": False,
+                "can_next": False,
+                "can_previous": False,
+                "can_stop": False,
+                "can_seek": False,
+            },
+            "sessions_count": 0,
+        }
+
+    def seek_relative(self, seconds: int) -> dict[str, Any]:
+        return {"ok": False, "action": "seek_relative", "seconds": seconds, "method": "stub", "error": "Stub POSIX"}
 
     def launch_app_url(
         self,

@@ -11,8 +11,49 @@ fn get_shell_info() -> serde_json::Value {
         "app": "Sitges Home",
         "slug": "sitges-home",
         "license": "GPL-3.0-only",
-        "overlay_planned_phase": 2
+        "overlay_window": "voice-overlay"
     })
+}
+
+#[tauri::command]
+fn set_voice_overlay(
+    app: tauri::AppHandle,
+    visible: bool,
+    monitor_x: Option<i32>,
+    monitor_y: Option<i32>,
+    monitor_width: Option<i32>,
+    monitor_height: Option<i32>,
+    position: Option<String>,
+) -> Result<(), String> {
+    if let Some(overlay) = app.get_webview_window("voice-overlay") {
+        if visible {
+            if let (Some(mx), Some(my), Some(mw), Some(mh)) =
+                (monitor_x, monitor_y, monitor_width, monitor_height)
+            {
+                let scale = overlay.scale_factor().unwrap_or(1.0);
+                let (win_w, win_h) = match overlay.outer_size() {
+                    Ok(sz) if sz.width > 0 && sz.height > 0 => (sz.width as i32, sz.height as i32),
+                    _ => ((520.0 * scale) as i32, (180.0 * scale) as i32),
+                };
+                let margin = (40.0 * scale) as i32;
+                let pos_key = position.as_deref().unwrap_or("top_center");
+                let (px, py) = match pos_key {
+                    "bottom_center" => (mx + (mw - win_w) / 2, my + mh - win_h - margin),
+                    "top_right" => (mx + mw - win_w - margin, my + margin),
+                    "bottom_right" => (mx + mw - win_w - margin, my + mh - win_h - margin),
+                    // "top_center" por defecto (evita tapar subtítulos en películas)
+                    _ => (mx + (mw - win_w) / 2, my + margin),
+                };
+                let _ = overlay.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(px, py),
+                ));
+            }
+            overlay.show().map_err(|e| e.to_string())?;
+        } else {
+            overlay.hide().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn stop_sidecar_if_running() {
@@ -55,7 +96,7 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .invoke_handler(tauri::generate_handler![get_shell_info])
+        .invoke_handler(tauri::generate_handler![get_shell_info, set_voice_overlay])
         .setup(|app| {
             let toggle_i = MenuItem::with_id(
                 app,

@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permisos base de Sitges Home",
-  "windows": ["main"],
+  "description": "Permisos base de Sitges Home y ventana overlay de voz",
+  "windows": ["main", "voice-overlay"],
   "permissions": [
     "core:default",
     "autostart:allow-enable",

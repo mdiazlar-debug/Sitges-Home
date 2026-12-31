@@ -35,7 +35,7 @@ const NAV_ITEMS: Array<{
   { id: "dashboard", label: "Inicio", icon: Home },
   { id: "domotica", label: "Domótica", icon: Lightbulb, badge: "F3" },
   { id: "scenes", label: "Escenas y Horarios", icon: CalendarClock, badge: "F3" },
-  { id: "voice_ai", label: "Voz e IAs", icon: Mic, badge: "F2" },
+  { id: "voice_ai", label: "Voz e IAs", icon: Mic },
   { id: "fixtures", label: "Fixtures", icon: Puzzle },
   { id: "remote", label: "Remoto móvil", icon: Smartphone, badge: "F4" },
   { id: "settings", label: "Ajustes", icon: Settings },

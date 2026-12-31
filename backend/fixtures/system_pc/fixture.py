@@ -32,6 +32,7 @@ class DisplayConfigRequest(BaseModel):
     control_monitor_id: str | None = None
     tv_monitor_id: str | None = None
     overlay_monitor_id: str | None = None
+    overlay_position: Literal["top_center", "bottom_center", "top_right", "bottom_right"] = "top_center"
 
 
 class PowerActionRequest(BaseModel):

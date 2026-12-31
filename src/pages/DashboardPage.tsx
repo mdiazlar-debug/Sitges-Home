@@ -45,6 +45,7 @@ interface DashboardPageProps {
   onToggleKeepAwake: () => Promise<void>;
   onToggleMicMute: () => Promise<void>;
   onGoToSettings: () => void;
+  onGoToVoice: () => void;
 }
 
 const APP_ICONS: Record<string, typeof Tv> = {
@@ -69,6 +70,7 @@ export function DashboardPage({
   onToggleKeepAwake,
   onToggleMicMute,
   onGoToSettings,
+  onGoToVoice,
 }: DashboardPageProps) {
   const [now, setNow] = useState(() => new Date());
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -117,6 +119,20 @@ export function DashboardPage({
   const tvMonitor = overview?.tv_monitor;
   const keepAwake = overview?.keep_awake;
   const micMuted = overview?.mic_muted ?? false;
+  const voiceState = overview?.voice?.state ?? (micMuted ? "muted" : "model_missing");
+  const mediaSession = overview?.media_session;
+  const canSeek = mediaSession?.active ? mediaSession.capabilities.can_seek : false;
+
+  const voiceBadgeText = (() => {
+    if (micMuted || voiceState === "muted") return "Mic silenciado";
+    if (voiceState === "model_missing") return "Voz: sin modelo";
+    if (voiceState === "listening") return `Escuchando "${overview?.voice?.wake_word || "sitges"}"`;
+    if (voiceState === "recording" || voiceState === "wake_detected") return "Escuchando orden...";
+    if (voiceState === "transcribing" || voiceState === "thinking") return "Procesando...";
+    if (voiceState === "speaking") return "Respondiendo...";
+    if (voiceState === "confirm_pending") return "Confirmación pendiente";
+    return "Voz en pausa";
+  })();
 
   const displayLabel = (app: LauncherApp) => {
     if (app.mode === "exec") return "Programa local";
@@ -176,19 +192,32 @@ export function DashboardPage({
             </span>
           </button>
 
-          {/* Estado del micrófono (placeholder neutro hasta Fase 2) */}
-          <button
-            type="button"
-            onClick={onToggleMicMute}
-            className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-              micMuted
-                ? "border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
-                : "border-border bg-canvas/80 text-text-secondary hover:border-accent/60 hover:text-text-primary"
-            }`}
-          >
-            {micMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4 text-text-muted" />}
-            <span>{micMuted ? "Mic silenciado" : "Voz pendiente (F2)"}</span>
-          </button>
+          {/* Estado real del motor de voz (Fase 2) */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onGoToVoice}
+              title="Abrir configuración de Voz e IAs"
+              className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
+                micMuted || voiceState === "muted"
+                  ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  : voiceState === "listening" || voiceState === "speaking" || voiceState === "recording"
+                    ? "border-active/40 bg-active/10 text-active"
+                    : "border-border bg-canvas/80 text-text-secondary hover:border-accent/60 hover:text-text-primary"
+              }`}
+            >
+              {micMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+              <span>{voiceBadgeText}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleMicMute}
+              title={micMuted ? "Activar micrófono" : "Silenciar micrófono"}
+              className="rounded-xl border border-border bg-canvas/80 p-2 text-text-secondary hover:border-accent/60 hover:text-text-primary"
+            >
+              {micMuted ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -270,11 +299,18 @@ export function DashboardPage({
 
       {/* Acciones rápidas reales de Fase 1: Multimedia + Volumen + Keep-Awake */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* Control Multimedia */}
+        {/* Control Multimedia (Windows SMTC + SendInput fallback) */}
         <div className="rounded-2xl border border-border bg-surface p-5">
-          <p className="text-xs font-semibold uppercase tracking-wider text-text-muted">
-            Control Multimedia
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wider text-text-muted">
+              Control Multimedia
+            </p>
+            {mediaSession?.active && (
+              <span className="max-w-[180px] truncate rounded-md bg-canvas px-2 py-0.5 text-[11px] text-accent">
+                {mediaSession.title || mediaSession.app_id || mediaSession.status}
+              </span>
+            )}
+          </div>
           <div className="mt-4 flex items-center justify-between gap-2">
             <button
               type="button"
@@ -287,15 +323,23 @@ export function DashboardPage({
             <button
               type="button"
               onClick={() => onMediaAction("seek_backward")}
-              title="Retroceder 10s (en Windows aplica solo si el reproductor tiene el foco; control dedicado en Fase 3)"
-              className="flex h-12 flex-1 items-center justify-center rounded-xl border border-border bg-canvas/80 text-text-secondary transition hover:border-accent/60 hover:text-text-primary"
+              title={
+                canSeek
+                  ? "Retroceder 10s (Windows SMTC)"
+                  : "El reproductor activo no expone salto ±10s vía Windows SMTC"
+              }
+              className={`flex h-12 flex-1 items-center justify-center rounded-xl border border-border bg-canvas/80 transition ${
+                canSeek
+                  ? "text-text-secondary hover:border-accent/60 hover:text-text-primary"
+                  : "text-text-muted opacity-50 hover:opacity-80"
+              }`}
             >
               <RotateCcw className="h-5 w-5" />
             </button>
             <button
               type="button"
               onClick={() => onMediaAction("play_pause")}
-              title="Reproducir / Pausar (tecla multimedia global)"
+              title="Reproducir / Pausar (Windows SMTC + SendInput)"
               className="flex h-12 flex-[1.3] items-center justify-center gap-1 rounded-xl bg-accent text-slate-950 transition hover:bg-accent-hover"
             >
               <Play className="h-4 w-4 fill-current" />
@@ -304,8 +348,16 @@ export function DashboardPage({
             <button
               type="button"
               onClick={() => onMediaAction("seek_forward")}
-              title="Adelantar 10s (en Windows aplica solo si el reproductor tiene el foco; control dedicado en Fase 3)"
-              className="flex h-12 flex-1 items-center justify-center rounded-xl border border-border bg-canvas/80 text-text-secondary transition hover:border-accent/60 hover:text-text-primary"
+              title={
+                canSeek
+                  ? "Adelantar 10s (Windows SMTC)"
+                  : "El reproductor activo no expone salto ±10s vía Windows SMTC"
+              }
+              className={`flex h-12 flex-1 items-center justify-center rounded-xl border border-border bg-canvas/80 transition ${
+                canSeek
+                  ? "text-text-secondary hover:border-accent/60 hover:text-text-primary"
+                  : "text-text-muted opacity-50 hover:opacity-80"
+              }`}
             >
               <RotateCw className="h-5 w-5" />
             </button>

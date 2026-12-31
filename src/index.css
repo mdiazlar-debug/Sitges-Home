@@ -5,11 +5,24 @@
 @tailwind utilities;
 
 @layer base {
-  html,
-  body,
+  html:not(.overlay-mode),
+  body:not(.overlay-mode),
   #root {
     height: 100%;
     background-color: var(--sh-bg-canvas);
+    color: var(--sh-text-primary);
+    font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  html.overlay-mode,
+  body.overlay-mode,
+  #overlay-root {
+    height: 100%;
+    background: transparent !important;
+    background-color: transparent !important;
+    border: none !important;
+    outline: none !important;
+    box-shadow: none !important;
     color: var(--sh-text-primary);
     font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }

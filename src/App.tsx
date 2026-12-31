@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppModal } from "./components/AppModal";
 import { Sidebar } from "./components/Sidebar";
 import { BRANDING } from "./config/branding";
@@ -7,6 +7,7 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { FixturesPage } from "./pages/FixturesPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { VoiceAiPage } from "./pages/VoiceAiPage";
 import { api, connectRealtimeSocket } from "./services/api";
 import type {
   AuthStatus,
@@ -42,6 +43,35 @@ export function App() {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingApp, setEditingApp] = useState<LauncherApp | null>(null);
+  const [modelProgress, setModelProgress] = useState<
+    Record<string, { status: string; progress: number; error?: string | null }>
+  >({});
+  const overviewRef = useRef<SystemOverview | null>(null);
+  const overlayHideTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    overviewRef.current = overview;
+  }, [overview]);
+
+  const resolveOverlayMonitor = useCallback((overrideMonitorId?: string | null) => {
+    const ov = overviewRef.current;
+    if (!ov || !ov.monitors.length) return null;
+    if (overrideMonitorId) {
+      const found = ov.monitors.find((m) => m.id === overrideMonitorId);
+      if (found) return found;
+    }
+    const overlayId = ov.display_config?.overlay_monitor_id;
+    const tvId = ov.display_config?.tv_monitor_id;
+    if (overlayId) {
+      const found = ov.monitors.find((m) => m.id === overlayId);
+      if (found) return found;
+    }
+    if (tvId) {
+      const found = ov.monitors.find((m) => m.id === tvId);
+      if (found) return found;
+    }
+    return ov.tv_monitor || ov.monitors.find((m) => !m.is_primary) || ov.monitors[0];
+  }, []);
 
   const showNotice = useCallback((message: string) => {
     setNotice(message);
@@ -85,6 +115,87 @@ export function App() {
       (event, payload) => {
         if (event === "connected" && payload && typeof payload === "object") {
           setOverview(payload as SystemOverview);
+        } else if (event === "model_download" && payload && typeof payload === "object") {
+          const p = payload as { model_id?: string; status?: string; progress?: number; error?: string | null };
+          if (p.model_id) {
+            setModelProgress((prev) => ({
+              ...prev,
+              [p.model_id!]: {
+                status: p.status || "downloading",
+                progress: p.progress ?? 0,
+                error: p.error ?? null,
+              },
+            }));
+          }
+        } else if (event === "voice_state" && payload && typeof payload === "object") {
+          const p = payload as {
+            state?: string;
+            terminal?: boolean;
+            auto_hide_seconds?: number;
+            overlay_test?: boolean;
+            preview_monitor_id?: string | null;
+            preview_position?: string | null;
+          };
+          if ("__TAURI_INTERNALS__" in window && p.state) {
+            const visibleStates = new Set([
+              "wake_detected",
+              "recording",
+              "transcribing",
+              "thinking",
+              "speaking",
+              "confirm_pending",
+              "error",
+              "response",
+            ]);
+            const hiddenStates = new Set(["idle", "model_missing", "listening", "muted"]);
+
+            if (overlayHideTimerRef.current !== null) {
+              window.clearTimeout(overlayHideTimerRef.current);
+              overlayHideTimerRef.current = null;
+            }
+
+            if (visibleStates.has(p.state) || p.overlay_test) {
+              const target = resolveOverlayMonitor(p.preview_monitor_id);
+              const position =
+                p.preview_position ||
+                overviewRef.current?.display_config?.overlay_position ||
+                "top_center";
+              void import("@tauri-apps/api/core").then(({ invoke }) => {
+                void invoke("set_voice_overlay", {
+                  visible: true,
+                  monitorX: target?.x,
+                  monitorY: target?.y,
+                  monitorWidth: target?.width,
+                  monitorHeight: target?.height,
+                  position,
+                });
+              });
+
+              if (p.state === "error" || p.state === "response" || p.terminal || p.overlay_test) {
+                const secs = Math.max(
+                  2,
+                  Number(
+                    p.auto_hide_seconds ??
+                      overviewRef.current?.voice?.config?.overlay_auto_hide_seconds ??
+                      6
+                  )
+                );
+                overlayHideTimerRef.current = window.setTimeout(() => {
+                  void import("@tauri-apps/api/core").then(({ invoke }) => {
+                    void invoke("set_voice_overlay", { visible: false });
+                  });
+                }, secs * 1000);
+              }
+            } else if (hiddenStates.has(p.state)) {
+              void import("@tauri-apps/api/core").then(({ invoke }) => {
+                void invoke("set_voice_overlay", { visible: false });
+              });
+            }
+          }
+          // En vista previa del overlay no refrescar overview para no pisar borradores sin guardar en Ajustes
+          if (!p.overlay_test) {
+            refreshAll();
+          }
         } else if (event === "fixture_updated" || event === "mic_state") {
           refreshAll();
         }
@@ -167,7 +278,11 @@ export function App() {
     action: "play_pause" | "next" | "previous" | "seek_backward" | "seek_forward" | "mute"
   ) => {
     try {
-      await api.sendMediaAction(action);
+      const res = await api.sendMediaAction(action);
+      if (!res.ok && res.error) {
+        showNotice(res.error);
+      }
+      refreshAll();
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Error enviando comando multimedia.");
     }
@@ -267,6 +382,7 @@ export function App() {
             onToggleKeepAwake={handleToggleKeepAwake}
             onToggleMicMute={handleToggleMicMute}
             onGoToSettings={() => setSection("settings")}
+            onGoToVoice={() => setSection("voice_ai")}
           />
         )}
 
@@ -304,10 +420,18 @@ export function App() {
           />
         )}
 
-        {(section === "domotica" ||
-          section === "scenes" ||
-          section === "voice_ai" ||
-          section === "remote") && <PlaceholderPage section={section} />}
+        {section === "voice_ai" && (
+          <VoiceAiPage
+            voiceStatus={overview?.voice ?? null}
+            modelProgress={modelProgress}
+            onRefreshGlobal={refreshAll}
+            onNotice={showNotice}
+          />
+        )}
+
+        {(section === "domotica" || section === "scenes" || section === "remote") && (
+          <PlaceholderPage section={section} />
+        )}
 
         {/* Toast de estado */}
         {notice && (
