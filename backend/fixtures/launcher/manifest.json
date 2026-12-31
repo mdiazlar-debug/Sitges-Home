@@ -1,0 +1,18 @@
+{
+  "id": "launcher",
+  "name": "Lanzador de Apps y Webs",
+  "version": "1.0.0",
+  "description": "Abre sitios web en modo app limpia (--app=URL) en la TV o monitor elegido, navegador predeterminado o ejecutables locales.",
+  "category": "media",
+  "enabled_by_default": true,
+  "permissions": ["process.launch", "display.read"],
+  "settings_schema": {
+    "default_fullscreen": { "type": "boolean", "default": true }
+  },
+  "ui_card": {
+    "icon": "layout-grid",
+    "accent": "#0EA5E9",
+    "section": "dashboard"
+  },
+  "voice_triggers": ["abrí", "abri", "lanzá", "lanza", "poné", "pone"]
+}

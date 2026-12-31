@@ -1,0 +1,18 @@
+{
+  "id": "system_pc",
+  "name": "Sistema y Energía PC",
+  "version": "1.0.0",
+  "description": "Controla el volumen maestro, Keep-Awake (evitar suspensión), configuración multi-monitor y acciones de energía del equipo.",
+  "category": "system",
+  "enabled_by_default": true,
+  "permissions": ["audio.master", "power.keep_awake", "power.control", "display.read"],
+  "settings_schema": {
+    "keep_awake_only_plugged_in": { "type": "boolean", "default": true }
+  },
+  "ui_card": {
+    "icon": "monitor",
+    "accent": "#10B981",
+    "section": "quick_actions"
+  },
+  "voice_triggers": ["volumen", "subí", "bajá", "despierta", "suspendé", "apagá la pc"]
+}

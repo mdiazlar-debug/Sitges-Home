@@ -1,0 +1,14 @@
+{
+  "_comment": "Stub de ventana secundaria para Fase 2 (Overlay de voz sobre la TV). Se agregará a tauri.conf.json -> app.windows en Fase 2.",
+  "label": "voice-overlay",
+  "title": "Sitges Home Voz",
+  "url": "/overlay.html",
+  "width": 480,
+  "height": 140,
+  "alwaysOnTop": true,
+  "decorations": false,
+  "transparent": true,
+  "focusable": false,
+  "skipTaskbar": true,
+  "visible": false
+}

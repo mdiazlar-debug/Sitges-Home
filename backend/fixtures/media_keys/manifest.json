@@ -1,0 +1,16 @@
+{
+  "id": "media_keys",
+  "name": "Control Multimedia",
+  "version": "1.0.0",
+  "description": "Envía teclas multimedia del sistema: reproducir/pausar, adelantar o retroceder 10s, siguiente, anterior y silenciar.",
+  "category": "media",
+  "enabled_by_default": true,
+  "permissions": ["input.media_keys"],
+  "settings_schema": {},
+  "ui_card": {
+    "icon": "play",
+    "accent": "#0EA5E9",
+    "section": "quick_actions"
+  },
+  "voice_triggers": ["pausá", "pausa", "reproducí", "siguiente", "anterior", "adelantá", "retrocedé", "silenciá"]
+}

@@ -1,0 +1,30 @@
+# Dependencias
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Builds
+dist/
+build/
+src-tauri/target/
+src-tauri/binaries/
+*.exe
+*.msi
+*.nsis
+
+# Datos locales y secretos
+.env
+.env.local
+*.db
+*.sqlite3
+*.sitgesbackup
+backend/data/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

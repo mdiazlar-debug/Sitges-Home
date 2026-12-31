@@ -1,0 +1,14 @@
+:root {
+  --sh-bg-canvas: #0b1220;
+  --sh-bg-surface: #0f172a;
+  --sh-bg-surface-elevated: #162033;
+  --sh-border-subtle: #1e293b;
+  --sh-accent-primary: #0ea5e9;
+  --sh-accent-primary-hover: #38bdf8;
+  --sh-accent-active: #10b981;
+  --sh-text-primary: #f8fafc;
+  --sh-text-secondary: #cbd5e1;
+  --sh-text-muted: #64748b;
+  --sh-radius-card: 1rem;
+  --sh-radius-button: 0.75rem;
+}
