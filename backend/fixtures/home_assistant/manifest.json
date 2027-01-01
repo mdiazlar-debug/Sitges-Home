@@ -1,0 +1,16 @@
+{
+  "id": "home_assistant",
+  "name": "Home Assistant (Puente Opcional)",
+  "version": "1.0.0",
+  "description": "Conector REST opcional si ya tenés Home Assistant en tu red. Desactivado por defecto (no requiere HAOS ni Docker).",
+  "category": "domotics",
+  "enabled_by_default": false,
+  "permissions": ["network.lan", "secrets.keyring"],
+  "settings_schema": {},
+  "ui_card": {
+    "icon": "home",
+    "accent": "#0EA5E9",
+    "section": "domotica"
+  },
+  "voice_triggers": ["prendé", "prende", "apagá", "apaga"]
+}

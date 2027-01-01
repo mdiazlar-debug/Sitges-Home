@@ -1,9 +1,87 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, WindowEvent,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WindowEvent, Wry,
 };
 use tauri_plugin_autostart::MacosLauncher;
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct MainWindowState {
+    maximized: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    x: Option<i32>,
+    y: Option<i32>,
+}
+
+impl Default for MainWindowState {
+    fn default() -> Self {
+        Self {
+            maximized: true,
+            width: Some(1280),
+            height: Some(800),
+            x: None,
+            y: None,
+        }
+    }
+}
+
+fn window_state_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("main-window-state.json"))
+}
+
+fn load_main_window_state(app: &tauri::AppHandle) -> Option<MainWindowState> {
+    let path = window_state_path(app)?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<MainWindowState>(&raw).ok()
+}
+
+fn save_main_window_state(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if window.label() != "main" {
+        return;
+    }
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Some(path) = window_state_path(app) else {
+        return;
+    };
+    let mut state = load_main_window_state(app).unwrap_or_default();
+    let is_max = window.is_maximized().unwrap_or(false);
+    state.maximized = is_max;
+    if !is_max {
+        if let Ok(sz) = window.outer_size() {
+            if sz.width >= 640 && sz.height >= 480 {
+                state.width = Some(sz.width);
+                state.height = Some(sz.height);
+            }
+        }
+        if let Ok(pos) = window.outer_position() {
+            if pos.x > -10000 && pos.y > -10000 {
+                state.x = Some(pos.x);
+                state.y = Some(pos.y);
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = fs::write(path, json);
+    }
+}
+
+struct TrayItemsState {
+    toggle_listen: Mutex<Option<MenuItem<Wry>>>,
+    toggle_mic: Mutex<Option<MenuItem<Wry>>>,
+    toggle_keep_awake: Mutex<Option<MenuItem<Wry>>>,
+}
 
 #[tauri::command]
 fn get_shell_info() -> serde_json::Value {
@@ -13,6 +91,52 @@ fn get_shell_info() -> serde_json::Value {
         "license": "GPL-3.0-only",
         "overlay_window": "voice-overlay"
     })
+}
+
+#[tauri::command]
+fn update_tray_state(
+    app: tauri::AppHandle,
+    listening: bool,
+    mic_muted: bool,
+    keep_awake: bool,
+    tooltip: String,
+) -> Result<(), String> {
+    if let Some(state) = app.try_state::<TrayItemsState>() {
+        if let Ok(guard) = state.toggle_listen.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if listening {
+                    "Detener escucha"
+                } else {
+                    "Activar escucha"
+                };
+                let _ = item.set_text(label);
+            }
+        }
+        if let Ok(guard) = state.toggle_mic.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if mic_muted {
+                    "Activar micrófono"
+                } else {
+                    "Silenciar micrófono"
+                };
+                let _ = item.set_text(label);
+            }
+        }
+        if let Ok(guard) = state.toggle_keep_awake.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if keep_awake {
+                    "Desactivar mantener PC despierta"
+                } else {
+                    "Mantener PC despierta"
+                };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -36,13 +160,13 @@ fn set_voice_overlay(
                     _ => ((520.0 * scale) as i32, (180.0 * scale) as i32),
                 };
                 let margin = (40.0 * scale) as i32;
+                let top_center_margin = (76.0 * scale) as i32;
                 let pos_key = position.as_deref().unwrap_or("top_center");
                 let (px, py) = match pos_key {
                     "bottom_center" => (mx + (mw - win_w) / 2, my + mh - win_h - margin),
                     "top_right" => (mx + mw - win_w - margin, my + margin),
                     "bottom_right" => (mx + mw - win_w - margin, my + mh - win_h - margin),
-                    // "top_center" por defecto (evita tapar subtítulos en películas)
-                    _ => (mx + (mw - win_w) / 2, my + margin),
+                    _ => (mx + (mw - win_w) / 2, my + top_center_margin),
                 };
                 let _ = overlay.set_position(tauri::Position::Physical(
                     tauri::PhysicalPosition::new(px, py),
@@ -75,8 +199,6 @@ fn toggle_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Evita que WebView2/Chromium intercepte teclas multimedia globales (VK_MEDIA_PLAY_PAUSE, etc.)
-    // cuando la ventana de Sitges Home tiene el foco en Windows.
     #[cfg(target_os = "windows")]
     {
         let flag = "--disable-features=HardwareMediaKeyHandling";
@@ -92,11 +214,20 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .manage(TrayItemsState {
+            toggle_listen: Mutex::new(None),
+            toggle_mic: Mutex::new(None),
+            toggle_keep_awake: Mutex::new(None),
+        })
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .invoke_handler(tauri::generate_handler![get_shell_info, set_voice_overlay])
+        .invoke_handler(tauri::generate_handler![
+            get_shell_info,
+            set_voice_overlay,
+            update_tray_state
+        ])
         .setup(|app| {
             let toggle_i = MenuItem::with_id(
                 app,
@@ -105,36 +236,58 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let mute_mic_i = MenuItem::with_id(
+            let listen_i = MenuItem::with_id(
                 app,
-                "toggle_mic",
-                "Mutear / Activar micrófono",
+                "toggle_listen",
+                "Activar escucha",
                 true,
                 None::<&str>,
             )?;
-            let pause_ka_i = MenuItem::with_id(
+            let mute_mic_i = MenuItem::with_id(
                 app,
-                "pause_keep_awake",
-                "Pausar Keep-Awake",
+                "toggle_mic",
+                "Silenciar micrófono",
+                true,
+                None::<&str>,
+            )?;
+            let ka_i = MenuItem::with_id(
+                app,
+                "toggle_keep_awake",
+                "Mantener PC despierta",
                 true,
                 None::<&str>,
             )?;
             let quit_i = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
 
-            let menu = Menu::with_items(app, &[&toggle_i, &mute_mic_i, &pause_ka_i, &quit_i])?;
+            if let Some(state) = app.try_state::<TrayItemsState>() {
+                *state.toggle_listen.lock().unwrap() = Some(listen_i.clone());
+                *state.toggle_mic.lock().unwrap() = Some(mute_mic_i.clone());
+                *state.toggle_keep_awake.lock().unwrap() = Some(ka_i.clone());
+            }
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let menu = Menu::with_items(
+                app,
+                &[&toggle_i, &listen_i, &mute_mic_i, &ka_i, &quit_i],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
-                .tooltip("Sitges Home")
+                .tooltip("Sitges Home · Voz en pausa")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle_window" => toggle_main_window(app),
+                    "toggle_listen" => {
+                        let _ = app.emit("tray:toggle-listen", ());
+                    }
                     "toggle_mic" => {
                         let _ = app.emit("tray:toggle-mic", ());
                     }
-                    "pause_keep_awake" => {
-                        let _ = app.emit("tray:pause-keep-awake", ());
+                    "toggle_keep_awake" => {
+                        let _ = app.emit("tray:toggle-keep-awake", ());
                     }
                     "quit" => {
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            save_main_window_state(app, &main_win);
+                        }
                         stop_sidecar_if_running();
                         app.exit(0);
                     }
@@ -156,14 +309,47 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
+            // Restaurar estado de la ventana principal (maximizada por defecto la primera vez; no aplica al overlay)
+            if let Some(main_win) = app.get_webview_window("main") {
+                match load_main_window_state(app.handle()) {
+                    None => {
+                        let _ = main_win.maximize();
+                    }
+                    Some(st) => {
+                        if st.maximized {
+                            let _ = main_win.maximize();
+                        } else {
+                            if let (Some(w), Some(h)) = (st.width, st.height) {
+                                if w >= 640 && h >= 480 {
+                                    let _ = main_win.set_size(Size::Physical(PhysicalSize::new(w, h)));
+                                }
+                            }
+                            if let (Some(x), Some(y)) = (st.x, st.y) {
+                                let _ = main_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                            }
+                        }
+                    }
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    // Minimizar a la bandeja en lugar de cerrar abruptamente
-                    let _ = window.hide();
-                    api.prevent_close();
+                match event {
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                        if let Some(win) = window.app_handle().get_webview_window("main") {
+                            save_main_window_state(window.app_handle(), &win);
+                        }
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if let Some(win) = window.app_handle().get_webview_window("main") {
+                            save_main_window_state(window.app_handle(), &win);
+                        }
+                        let _ = window.hide();
+                        api.prevent_close();
+                    }
+                    _ => {}
                 }
             }
         })

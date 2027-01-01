@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
+import webbrowser
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +21,8 @@ from backend.core.config import config_manager
 from backend.core.fixture_loader import fixture_loader
 from backend.core.model_manager import model_manager
 from backend.core.os_adapter import os_adapter
-from backend.core.router import LAYER1_REFERENCE, hybrid_router
+from backend.core.router import LAYER1_REFERENCE, _collect_all_domotics_candidates, hybrid_router
+from backend.core.scheduler import automation_manager, compute_sun_times
 from backend.core.voice_engine import voice_engine
 
 START_TIME = time.monotonic()
@@ -65,14 +69,37 @@ ws_manager = ConnectionManager()
 async def lifespan(_app: FastAPI):
     ws_manager.set_loop(asyncio.get_running_loop())
 
-    # Conectar callbacks de progreso de modelos y estados del motor de voz al WebSocket
+    def _collect_stt_prompt_terms() -> list[str]:
+        terms: list[str] = []
+        try:
+            from backend.fixtures.launcher.fixture import _load_apps
+
+            for a in _load_apps():
+                terms.append(a["name"])
+                terms.extend(a.get("aliases", []))
+        except Exception:
+            pass
+        for dev, names in _collect_all_domotics_candidates():
+            terms.extend(names)
+        for sc in automation_manager.list_scenes():
+            terms.append(sc["name"])
+            terms.extend(sc.get("aliases", []))
+        return terms
+
+    # Conectar callbacks de progreso de modelos, scheduler y estados del motor de voz al WebSocket
     model_manager.set_progress_callback(
         lambda payload: ws_manager.broadcast_threadsafe("model_download", payload)
     )
     voice_engine.set_callbacks(
         state_callback=lambda _state, payload: ws_manager.broadcast_threadsafe("voice_state", payload),
         command_handler=lambda text: hybrid_router.route(text, simulate=False),
+        prompt_context_provider=_collect_stt_prompt_terms,
     )
+    automation_manager.set_callbacks(
+        event_callback=lambda ev, payload: ws_manager.broadcast_threadsafe(ev, payload),
+        tts_callback=lambda text: asyncio.run(voice_engine.speak_async(text, emit_overlay=False)),
+    )
+    automation_manager.start()
 
     # Restaurar Keep-Awake guardado al iniciar
     ka = config_manager.get_section("keep_awake")
@@ -83,6 +110,9 @@ async def lifespan(_app: FastAPI):
             only_when_plugged_in=bool(ka.get("only_when_plugged_in", True)),
         )
 
+    # Conectar avisos de fallback / reactivación / sugerencia Ollama al canal WebSocket
+    ai_provider_manager.set_notice_callback(lambda payload: ws_manager.broadcast_threadsafe("ai_notice", payload))
+
     # Si la escucha continua estaba habilitada y el modelo Vosk está instalado, iniciar automáticamente
     voice_cfg = config_manager.get_section("voice")
     if voice_cfg.get("enabled") and model_manager.get_vosk_model_path() is not None:
@@ -92,6 +122,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        automation_manager.stop()
         voice_engine.stop_listening()
         # Garantizar que al cerrar la app se restaure el estado normal de suspensión del SO
         os_adapter.set_keep_awake(enabled=False)
@@ -131,6 +162,10 @@ class MicMuteRequest(BaseModel):
     muted: bool
 
 
+class OpenUrlRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2000)
+
+
 class ValidateWakeWordRequest(BaseModel):
     phrase: str = Field(..., max_length=80)
 
@@ -165,6 +200,15 @@ class DefaultProviderRequest(BaseModel):
 
 class PrefixesRequest(BaseModel):
     prefixes: list[str]
+
+
+class PriorityOrderRequest(BaseModel):
+    order: list[str]
+
+
+class FallbackSettingsRequest(BaseModel):
+    auto_fallback: bool | None = None
+    fallback_tts_notice: bool | None = None
 
 
 # =============================================================================
@@ -205,10 +249,12 @@ def get_config() -> dict[str, Any]:
 
 @app.patch("/api/config/{section}")
 def patch_config_section(section: str, updates: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"display", "keep_awake", "system", "remote", "onboarding", "voice"}
+    allowed = {"display", "keep_awake", "system", "remote", "onboarding", "voice", "location"}
     if section not in allowed:
         raise HTTPException(status_code=400, detail=f"Sección de configuración no editable: {section}")
     updated = config_manager.update_section(section, updates)
+    if section == "location":
+        automation_manager.sync_all_jobs()
     return {"section": section, "value": updated}
 
 
@@ -233,6 +279,30 @@ async def set_mic_mute(payload: MicMuteRequest) -> dict[str, Any]:
     return {"muted": muted}
 
 
+@app.post("/api/system/open-url")
+def open_external_url(payload: OpenUrlRequest) -> dict[str, Any]:
+    raw_url = (payload.url or "").strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        err = f"URL inválida o esquema no permitido (solo http/https): {raw_url}"
+        print(f"[open-url] url={raw_url!r} | ok=False | error={err}", flush=True)
+        raise HTTPException(status_code=400, detail=err)
+
+    try:
+        if sys.platform == "win32":
+            os.startfile(raw_url)  # type: ignore[attr-defined]
+        else:
+            opened = webbrowser.open(raw_url)
+            if not opened:
+                raise RuntimeError("No se pudo iniciar el navegador predeterminado.")
+        print(f"[open-url] url={raw_url!r} | ok=True | error=None", flush=True)
+        return {"ok": True, "url": raw_url}
+    except Exception as exc:
+        err = str(exc)
+        print(f"[open-url] url={raw_url!r} | ok=False | error={err}", flush=True)
+        return {"ok": False, "url": raw_url, "error": err}
+
+
 @app.get("/api/system/overview")
 def get_system_overview() -> dict[str, Any]:
     monitors = [m.to_dict() for m in os_adapter.get_monitors()]
@@ -248,6 +318,12 @@ def get_system_overview() -> dict[str, Any]:
     fixtures = fixture_loader.list_fixtures()
     system_cfg = config_manager.get_section("system")
 
+    favorites = [dev for dev, _ in _collect_all_domotics_candidates() if dev.get("favorite")][:6]
+    quick_scenes = [s for s in automation_manager.list_scenes() if s.get("enabled")][:4]
+    active_timers = automation_manager.list_timers(only_active=True)
+    schedules = [s for s in automation_manager.list_schedules() if s.get("enabled") and s.get("next_run_at")]
+    schedules.sort(key=lambda s: s["next_run_at"] or "")
+
     return {
         "branding": get_branding_dict(),
         "auth": config_manager.get_auth_status(),
@@ -261,6 +337,12 @@ def get_system_overview() -> dict[str, Any]:
         "mic_muted": bool(system_cfg.get("mic_muted", False)),
         "voice": voice_engine.get_status(),
         "media_session": os_adapter.get_media_session(),
+        "location": config_manager.get_section("location"),
+        "solar": automation_manager.get_local_sun_times(),
+        "domotics_favorites": favorites,
+        "scenes_quick": quick_scenes,
+        "active_timers": active_timers,
+        "next_schedule": schedules[0] if schedules else None,
         "fixtures_active": sum(1 for f in fixtures if f["enabled"]),
         "fixtures_total": len(fixtures),
     }
@@ -315,9 +397,12 @@ async def update_voice_config(updates: dict[str, Any]) -> dict[str, Any]:
         "wake_word_aliases",
         "wake_debug_log",
         "mic_device_index",
+        "mic_sensitivity_floor",
         "whisper_size",
+        "stt_cloud_groq_enabled",
         "ducking_enabled",
         "pause_media_on_wake",
+        "barge_in_enabled",
         "feedback_mode",
         "tts_engine",
         "tts_preset",
@@ -329,6 +414,8 @@ async def update_voice_config(updates: dict[str, Any]) -> dict[str, Any]:
     }
     safe = {k: v for k, v in updates.items() if k in allowed}
     updated = config_manager.update_section("voice", safe)
+    if "whisper_size" in safe:
+        voice_engine.preload_whisper_async()
     await ws_manager.broadcast("voice_state", voice_engine.get_status())
     return {"config": updated, "status": voice_engine.get_status()}
 
@@ -373,6 +460,15 @@ def ptt_start() -> dict[str, Any]:
 @app.post("/api/voice/push-to-talk/stop")
 async def ptt_stop() -> dict[str, Any]:
     return voice_engine.push_to_talk_stop()
+
+
+class StopSpeakingRequest(BaseModel):
+    reason: str = "button"
+
+
+@app.post("/api/voice/stop-speaking")
+async def stop_speaking(payload: StopSpeakingRequest | None = None) -> dict[str, Any]:
+    return voice_engine.stop_speaking(payload.reason if payload else "button")
 
 
 @app.post("/api/voice/overlay/test")
@@ -493,6 +589,188 @@ def set_default_ai_provider(payload: DefaultProviderRequest) -> dict[str, Any]:
 @app.put("/api/ai/prefixes")
 def set_ai_prefixes(payload: PrefixesRequest) -> dict[str, Any]:
     return {"explicit_prefixes": ai_provider_manager.set_explicit_prefixes(payload.prefixes)}
+
+
+@app.get("/api/ai/providers/{provider_id}/models")
+async def get_ai_provider_models(provider_id: str, refresh: bool = False) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(ai_provider_manager.get_models_for_provider, provider_id, refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/providers/{provider_id}/models/refresh")
+async def refresh_ai_provider_models(provider_id: str) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(ai_provider_manager.get_models_for_provider, provider_id, True)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/providers/{provider_id}/retry")
+def retry_ai_provider_now(provider_id: str) -> dict[str, Any]:
+    try:
+        return {"ok": True, "provider": ai_provider_manager.clear_provider_cooldown(provider_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.put("/api/ai/priority")
+def set_ai_priority(payload: PriorityOrderRequest) -> dict[str, Any]:
+    return {"priority_order": ai_provider_manager.set_priority_order(payload.order)}
+
+
+@app.put("/api/ai/fallback")
+def set_ai_fallback_settings(payload: FallbackSettingsRequest) -> dict[str, Any]:
+    return ai_provider_manager.set_fallback_settings(
+        auto_fallback=payload.auto_fallback,
+        fallback_tts_notice=payload.fallback_tts_notice,
+    )
+
+
+@app.get("/api/ai/ollama/status")
+async def get_ollama_status() -> dict[str, Any]:
+    return await asyncio.to_thread(ai_provider_manager.check_ollama_status)
+
+
+# =============================================================================
+# Phase 3: Scenes, Schedules, Solar & Timers
+# =============================================================================
+
+
+class ScenePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    icon: str = "sparkles"
+    accent: str = "#0EA5E9"
+    aliases: list[str] = Field(default_factory=list)
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+    announcement: str = ""
+    enabled: bool = True
+
+
+class SchedulePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    trigger_type: str = "fixed"  # fixed | sunrise | sunset
+    time_hhmm: str | None = "20:00"
+    offset_minutes: int = 0
+    days: list[str] = Field(default_factory=lambda: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
+    action_type: str = "scene"  # scene | device
+    action_payload: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class TimerCreatePayload(BaseModel):
+    duration_seconds: int = Field(..., ge=1, le=86400)
+    label: str = ""
+    action: dict[str, Any] = Field(default_factory=dict)
+
+
+class StopwatchStartPayload(BaseModel):
+    label: str = ""
+
+
+@app.get("/api/scenes")
+def list_scenes() -> dict[str, Any]:
+    return {"scenes": automation_manager.list_scenes()}
+
+
+@app.post("/api/scenes", status_code=201)
+def create_scene(payload: ScenePayload) -> dict[str, Any]:
+    return {"scene": automation_manager.create_scene(payload.model_dump())}
+
+
+@app.put("/api/scenes/{scene_id}")
+def update_scene(scene_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    updated = automation_manager.update_scene(scene_id, payload)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Escena no encontrada.")
+    return {"scene": updated}
+
+
+@app.delete("/api/scenes/{scene_id}")
+def delete_scene(scene_id: str) -> dict[str, Any]:
+    if not automation_manager.delete_scene(scene_id):
+        raise HTTPException(status_code=404, detail="Escena no encontrada.")
+    return {"deleted": scene_id}
+
+
+@app.post("/api/scenes/{scene_id}/run")
+async def run_scene(scene_id: str) -> dict[str, Any]:
+    return await asyncio.to_thread(automation_manager.run_scene, scene_id)
+
+
+@app.get("/api/schedules")
+def list_schedules() -> dict[str, Any]:
+    return {"schedules": automation_manager.list_schedules(), "solar": automation_manager.get_local_sun_times()}
+
+
+@app.post("/api/schedules", status_code=201)
+def create_schedule(payload: SchedulePayload) -> dict[str, Any]:
+    return {"schedule": automation_manager.create_schedule(payload.model_dump())}
+
+
+@app.put("/api/schedules/{sched_id}")
+def update_schedule(sched_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    updated = automation_manager.update_schedule(sched_id, payload)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Horario no encontrado.")
+    return {"schedule": updated}
+
+
+@app.delete("/api/schedules/{sched_id}")
+def delete_schedule(sched_id: str) -> dict[str, Any]:
+    if not automation_manager.delete_schedule(sched_id):
+        raise HTTPException(status_code=404, detail="Horario no encontrado.")
+    return {"deleted": sched_id}
+
+
+@app.post("/api/schedules/{sched_id}/run")
+async def run_schedule(sched_id: str) -> dict[str, Any]:
+    return await asyncio.to_thread(automation_manager.run_schedule_now, sched_id)
+
+
+@app.get("/api/solar")
+def get_solar(lat: float | None = None, lon: float | None = None, tz: str = "America/Argentina/Buenos_Aires") -> dict[str, Any]:
+    if lat is not None and lon is not None:
+        return {"configured": True, **compute_sun_times(lat, lon, tz)}
+    return automation_manager.get_local_sun_times()
+
+
+@app.get("/api/timers")
+def list_timers(only_active: bool = False) -> dict[str, Any]:
+    return {"timers": automation_manager.list_timers(only_active=only_active)}
+
+
+@app.post("/api/timers", status_code=201)
+def create_timer(payload: TimerCreatePayload) -> dict[str, Any]:
+    return {"timer": automation_manager.create_timer(payload.duration_seconds, payload.label, payload.action)}
+
+
+@app.delete("/api/timers/{timer_id}")
+def cancel_timer(timer_id: str) -> dict[str, Any]:
+    return automation_manager.cancel_timer(timer_id)
+
+
+@app.get("/api/stopwatch")
+def get_stopwatch() -> dict[str, Any]:
+    return automation_manager.get_stopwatch_status()
+
+
+@app.post("/api/stopwatch/start")
+def start_stopwatch(payload: StopwatchStartPayload | None = None) -> dict[str, Any]:
+    return automation_manager.start_stopwatch(payload.label if payload else "")
+
+
+@app.post("/api/stopwatch/stop")
+def stop_stopwatch() -> dict[str, Any]:
+    return automation_manager.stop_stopwatch()
+
+
+@app.delete("/api/stopwatch/logs/{log_id}")
+def delete_stopwatch_log(log_id: str) -> dict[str, Any]:
+    if not automation_manager.delete_stopwatch_log(log_id):
+        raise HTTPException(status_code=404, detail="Registro de cronómetro no encontrado.")
+    return {"deleted": log_id}
 
 
 # =============================================================================

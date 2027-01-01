@@ -1,0 +1,16 @@
+{
+  "id": "wake_on_lan",
+  "name": "Wake-on-LAN",
+  "version": "1.0.0",
+  "description": "Envía paquetes mágicos UDP (puerto 9) para encender PCs, servidores o Smart TVs compatibles en la red local.",
+  "category": "domotics",
+  "enabled_by_default": true,
+  "permissions": ["network.lan.udp"],
+  "settings_schema": {},
+  "ui_card": {
+    "icon": "power",
+    "accent": "#0EA5E9",
+    "section": "domotica"
+  },
+  "voice_triggers": ["prendé", "prende", "encendé", "enciende"]
+}

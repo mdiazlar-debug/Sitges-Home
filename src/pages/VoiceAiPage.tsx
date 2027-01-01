@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   ExternalLink,
   KeyRound,
@@ -11,6 +15,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldCheck,
   Sparkles,
@@ -19,11 +24,13 @@ import {
   Volume2,
   X,
 } from "lucide-react";
+import { OllamaGuideModal } from "../components/OllamaGuideModal";
 import { api } from "../services/api";
 import type {
   AIProviderInfo,
   AIProvidersResponse,
   MicrophoneInfo,
+  OllamaSuggestion,
   RouterTestResult,
   TtsVoicesResponse,
   VoiceModelInfo,
@@ -69,6 +76,13 @@ export function VoiceAiPage({
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [aliasDrafts, setAliasDrafts] = useState<Record<string, string>>({});
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const [refreshingModels, setRefreshingModels] = useState<string | null>(null);
+  const [modelFetchErrors, setModelFetchErrors] = useState<Record<string, string>>({});
+  const [advancedOpen, setAdvancedOpen] = useState<Record<string, boolean>>({});
+  const [openRouterFreeOnly, setOpenRouterFreeOnly] = useState(true);
+  const [cooldownNow, setCooldownNow] = useState(() => Math.floor(Date.now() / 1000));
+  const [ollamaGuide, setOllamaGuide] = useState<OllamaSuggestion | null>(null);
+  const [ollamaLiveStatus, setOllamaLiveStatus] = useState<OllamaSuggestion | null>(null);
 
   const [reference, setReference] = useState<
     Array<{ category: string; examples: string[]; action: string }>
@@ -273,6 +287,74 @@ export function VoiceAiPage({
       setRouterResult(res);
     } finally {
       setRunningRouterTest(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== "providers") return;
+    const iv = window.setInterval(() => setCooldownNow(Math.floor(Date.now() / 1000)), 1000);
+    void api.getOllamaStatus().then(setOllamaLiveStatus).catch(() => {});
+    return () => window.clearInterval(iv);
+  }, [tab]);
+
+  const formatMmSs = (secs: number) => {
+    const safe = Math.max(0, Math.floor(secs));
+    const m = Math.floor(safe / 60);
+    const s = safe % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
+  const handleMoveProvider = async (index: number, dir: -1 | 1) => {
+    if (!aiData) return;
+    const target = index + dir;
+    if (target < 0 || target >= aiData.providers.length) return;
+    const ids = aiData.providers.map((p) => p.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(target, 0, moved);
+    await api.setAiPriority(ids);
+    await loadAll();
+  };
+
+  const handleRefreshModels = async (provider: AIProviderInfo) => {
+    setRefreshingModels(provider.id);
+    setModelFetchErrors((prev) => ({ ...prev, [provider.id]: "" }));
+    try {
+      const res = await api.refreshAiModels(provider.id);
+      await loadAll();
+      if (provider.id === "ollama") {
+        void api.getOllamaStatus().then(setOllamaLiveStatus).catch(() => {});
+      }
+      if (res.ok) {
+        onNotice(`${provider.name}: ${res.models.length} modelos actualizados (${res.source}).`);
+      } else {
+        const msg = res.error || `No se pudo actualizar modelos de ${provider.name}.`;
+        setModelFetchErrors((prev) => ({ ...prev, [provider.id]: msg }));
+        onNotice(msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Error consultando modelos de ${provider.name}.`;
+      setModelFetchErrors((prev) => ({ ...prev, [provider.id]: msg }));
+      onNotice(msg);
+    } finally {
+      setRefreshingModels(null);
+    }
+  };
+
+  const handleRetryProvider = async (provider: AIProviderInfo) => {
+    await api.retryAiProvider(provider.id);
+    await loadAll();
+    onNotice(`${provider.name} reactivado manualmente.`);
+  };
+
+  const handleOpenExternalUrl = async (url: string) => {
+    try {
+      const res = await api.openExternalUrl(url);
+      if (!res.ok) {
+        onNotice(`No se pudo abrir el navegador (${res.error || "error desconocido"}). Copiá esta URL: ${url}`);
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "error de conexión";
+      onNotice(`No se pudo abrir ${url} (${reason}).`);
     }
   };
 
@@ -567,10 +649,54 @@ export function VoiceAiPage({
                   className="w-full rounded-xl border border-border bg-canvas px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-accent"
                 >
                   <option value="tiny">Tiny (~75 MB · ultrarrápido en notebooks CPU)</option>
-                  <option value="base">Base (~145 MB · balanceado)</option>
-                  <option value="small">Small (~480 MB · mayor precisión, más lento en CPU)</option>
+                  <option value="base">Base (~145 MB · mínimo recomendado para español/voseo)</option>
+                  <option value="small">Small (~480 MB · mejor con nombres propios y TV/ruido)</option>
                 </select>
+                <p className="mt-1.5 text-[11px] text-text-muted">
+                  <code>base</code> es el mínimo recomendado para español/voseo; si <code>tiny</code> distorsiona verbos iniciales (ej. &ldquo;abrí&rdquo;), pasá a <code>Whisper Base</code>.
+                </p>
               </div>
+
+              <div className="mt-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-text-secondary">Sensibilidad del micrófono (piso VAD)</span>
+                  <span className="font-semibold text-accent tabular-nums">
+                    {Math.round(cfg?.mic_sensitivity_floor ?? 45)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={20}
+                  max={200}
+                  step={5}
+                  value={cfg?.mic_sensitivity_floor ?? 45}
+                  onChange={async (e) => {
+                    await api.updateVoiceConfig({ mic_sensitivity_floor: Number(e.target.value) });
+                    await onRefreshGlobal();
+                  }}
+                  className="mt-1.5 h-2 w-full cursor-pointer accent-[#0EA5E9]"
+                />
+                <div className="mt-0.5 flex justify-between text-[10px] text-text-muted">
+                  <span>Más sensible (20)</span>
+                  <span>Recomendado (45)</span>
+                  <span>Menos sensible (200)</span>
+                </div>
+              </div>
+
+              <label className="mt-3 flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-3.5 py-2 text-xs">
+                <span className="text-text-secondary">
+                  STT rápido en la nube (Groq Whisper, opcional si cargaste clave Groq)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg?.stt_cloud_groq_enabled)}
+                  onChange={async (e) => {
+                    await api.updateVoiceConfig({ stt_cloud_groq_enabled: e.target.checked });
+                    await onRefreshGlobal();
+                  }}
+                  className="h-4 w-4 accent-[#0EA5E9]"
+                />
+              </label>
             </div>
 
             <div className="space-y-3 rounded-2xl border border-border bg-surface p-5">
@@ -596,6 +722,18 @@ export function VoiceAiPage({
                   checked={Boolean(cfg?.pause_media_on_wake ?? true)}
                   onChange={async (e) => {
                     await api.updateVoiceConfig({ pause_media_on_wake: e.target.checked });
+                    await onRefreshGlobal();
+                  }}
+                  className="h-4 w-4 accent-[#0EA5E9]"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm">
+                <span className="text-text-secondary">Interrumpir respuesta con wake word (barge-in)</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg?.barge_in_enabled)}
+                  onChange={async (e) => {
+                    await api.updateVoiceConfig({ barge_in_enabled: e.target.checked });
                     await onRefreshGlobal();
                   }}
                   className="h-4 w-4 accent-[#0EA5E9]"
@@ -653,7 +791,14 @@ export function VoiceAiPage({
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-text-primary">{m.name}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-text-primary">{m.name}</span>
+                          {m.active && (
+                            <span className="rounded bg-active/20 px-1.5 py-0.5 text-[10px] font-semibold text-active">
+                              Activo
+                            </span>
+                          )}
+                        </div>
                         <span className="rounded bg-surface px-2 py-0.5 text-[11px] text-text-muted">
                           ~{m.size_mb} MB
                         </span>
@@ -848,170 +993,544 @@ export function VoiceAiPage({
       {/* TAB 3: Proveedores de IA (BYOK) */}
       {tab === "providers" && aiData && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-5 py-4">
-            <div className="flex items-center gap-2 text-xs text-text-secondary">
-              <ShieldCheck className="h-4 w-4 text-active" />
-              <span>
-                Tus API Keys se guardan únicamente en Windows Credential Manager (<code>keyring</code>).
-              </span>
+          <div className="space-y-3 rounded-2xl border border-border bg-surface px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-text-secondary">
+                <ShieldCheck className="h-4 w-4 text-active" />
+                <span>
+                  Tus API Keys se guardan únicamente en Windows Credential Manager (<code>keyring</code>).
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-text-muted">IA predeterminada (Capa 2):</span>
+                <select
+                  value={aiData.default_provider}
+                  onChange={async (e) => {
+                    await api.setDefaultAiProvider(e.target.value);
+                    await loadAll();
+                    onNotice("IA predeterminada actualizada.");
+                  }}
+                  className="rounded-xl border border-border bg-canvas px-3 py-1.5 text-xs font-semibold text-text-primary"
+                >
+                  {aiData.providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-text-muted">IA predeterminada (Capa 2):</span>
-              <select
-                value={aiData.default_provider}
-                onChange={async (e) => {
-                  await api.setDefaultAiProvider(e.target.value);
-                  await loadAll();
-                  onNotice("IA predeterminada actualizada.");
-                }}
-                className="rounded-xl border border-border bg-canvas px-3 py-1.5 text-xs font-semibold text-text-primary"
-              >
-                {aiData.providers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3 text-xs">
+              <label className="flex cursor-pointer items-center gap-2 text-text-secondary">
+                <input
+                  type="checkbox"
+                  checked={Boolean(aiData.auto_fallback ?? true)}
+                  onChange={async (e) => {
+                    await api.setAiFallbackSettings({ auto_fallback: e.target.checked });
+                    await loadAll();
+                  }}
+                  className="h-4 w-4 accent-[#0EA5E9]"
+                />
+                <span>Fallback automático si una IA se queda sin cupo o crédito (usa el orden de prioridad ↑ / ↓)</span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 text-text-secondary">
+                <input
+                  type="checkbox"
+                  checked={Boolean(aiData.fallback_tts_notice ?? true)}
+                  onChange={async (e) => {
+                    await api.setAiFallbackSettings({ fallback_tts_notice: e.target.checked });
+                    await loadAll();
+                  }}
+                  className="h-4 w-4 accent-[#0EA5E9]"
+                />
+                <span>Aviso breve por voz al cambiar de IA</span>
+              </label>
             </div>
+
+            <p className="text-[11px] text-text-muted">
+              Nota: aparecer en la lista de modelos de un proveedor no garantiza cupo gratuito activo en todos los modelos.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {aiData.providers.map((p) => (
-              <div key={p.id} className="rounded-2xl border border-border bg-surface p-5 space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="text-base font-semibold text-text-primary">{p.name}</h3>
-                      {aiData.default_provider === p.id && (
-                        <span className="rounded bg-accent/15 px-2 py-0.5 text-[10px] font-semibold text-accent">
-                          Predeterminada
+            {aiData.providers.map((p, idx) => {
+              const liveRem =
+                p.cooldown_until && p.cooldown_until > cooldownNow
+                  ? Math.max(0, Math.floor(p.cooldown_until - cooldownNow))
+                  : 0;
+              const rawRt =
+                (p.runtime_status === "cooldown" || p.runtime_status === "no_credit") && liveRem <= 0
+                  ? "active"
+                  : p.runtime_status || "active";
+
+              const isOfficialCloud = !["ollama", "openai_compatible"].includes(p.id);
+              const isOllamaReady = Boolean(ollamaLiveStatus?.running && ollamaLiveStatus?.has_models);
+              const isConfigured = p.requires_key
+                ? p.has_key
+                : p.id === "ollama"
+                ? isOllamaReady
+                : Boolean((p.base_url || "").trim());
+
+              // Jerarquía estricta de 6 estados (1 solo badge coherente)
+              let uiState:
+                | "unconfigured"
+                | "paused"
+                | "invalid_key"
+                | "no_credit"
+                | "cooldown"
+                | "ready";
+              if (!isConfigured) {
+                uiState = "unconfigured";
+              } else if (!p.enabled) {
+                uiState = "paused";
+              } else if (rawRt === "invalid_key") {
+                uiState = "invalid_key";
+              } else if (rawRt === "no_credit") {
+                uiState = "no_credit";
+              } else if (rawRt === "cooldown" && liveRem > 0) {
+                uiState = "cooldown";
+              } else {
+                uiState = "ready";
+              }
+
+              const rawModels = p.models || [];
+              const filteredModels =
+                p.id === "openrouter" && openRouterFreeOnly
+                  ? rawModels.filter((m) => m.is_free)
+                  : rawModels;
+              const isAdvOpen = Boolean(advancedOpen[p.id]);
+              const fetchErr = modelFetchErrors[p.id];
+
+              return (
+                <div key={p.id} className="rounded-2xl border border-border bg-surface p-5 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded bg-canvas px-1.5 py-0.5 text-[10px] font-bold text-text-muted">
+                          #{idx + 1}
                         </span>
-                      )}
+                        <h3 className="text-base font-semibold text-text-primary">{p.name}</h3>
+                        {aiData.default_provider === p.id && (
+                          <span className="rounded bg-accent/15 px-2 py-0.5 text-[10px] font-semibold text-accent">
+                            Predeterminada
+                          </span>
+                        )}
+                        {uiState === "unconfigured" && (
+                          <span className="rounded bg-canvas px-2 py-0.5 text-[10px] font-semibold text-text-muted ring-1 ring-border">
+                            Sin configurar
+                          </span>
+                        )}
+                        {uiState === "paused" && (
+                          <span className="rounded bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200/80 ring-1 ring-amber-500/20">
+                            Pausado
+                          </span>
+                        )}
+                        {uiState === "invalid_key" && (
+                          <span className="rounded bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
+                            Clave inválida
+                          </span>
+                        )}
+                        {uiState === "no_credit" && (
+                          <span className="rounded bg-orange-500/20 px-2 py-0.5 text-[10px] font-semibold text-orange-300">
+                            Sin crédito
+                          </span>
+                        )}
+                        {uiState === "cooldown" && (
+                          <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums">
+                            En espera · vuelve en {formatMmSs(liveRem)}
+                          </span>
+                        )}
+                        {uiState === "ready" && (
+                          <span className="rounded bg-active/15 px-2 py-0.5 text-[10px] font-semibold text-active ring-1 ring-active/30">
+                            Listo
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-text-muted">
+                        ID: <code>{p.id}</code> ·{" "}
+                        {p.requires_key
+                          ? p.has_key
+                            ? "API Key guardada"
+                            : "Sin API Key"
+                          : p.id === "ollama"
+                          ? isOllamaReady
+                            ? `Ollama conectado (${ollamaLiveStatus?.models.length ?? 0} modelo/s)`
+                            : "Ollama local sin conexión o sin modelos"
+                          : p.base_url
+                          ? "Servidor configurado"
+                          : "Sin URL de servidor"}
+                      </p>
                     </div>
-                    <p className="text-xs text-text-muted">
-                      ID: <code>{p.id}</code> ·{" "}
-                      {p.requires_key
-                        ? p.has_key
-                          ? "API Key guardada"
-                          : "Sin API Key"
-                        : "No requiere API Key"}
-                    </p>
-                  </div>
 
-                  {p.key_url && (
-                    <a
-                      href={p.key_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="flex items-center gap-1 rounded-lg border border-border bg-canvas px-2.5 py-1 text-[11px] font-medium text-accent hover:border-accent"
-                    >
-                      <KeyRound className="h-3 w-3" />
-                      <span>Obtener clave</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  )}
-                </div>
-
-                {/* Modelo y URL base */}
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
-                    type="text"
-                    defaultValue={p.model}
-                    onBlur={(e) => api.updateAiProvider(p.id, { model: e.target.value })}
-                    placeholder="Modelo"
-                    className="rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary"
-                  />
-                  {p.id !== "gemini" && (
-                    <input
-                      type="text"
-                      defaultValue={p.base_url}
-                      onBlur={(e) => api.updateAiProvider(p.id, { base_url: e.target.value })}
-                      placeholder="Base URL"
-                      className="rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary"
-                    />
-                  )}
-                </div>
-
-                {/* API Key */}
-                {p.requires_key && (
-                  <div className="flex gap-2">
-                    <input
-                      type="password"
-                      value={keyDrafts[p.id] || ""}
-                      onChange={(e) =>
-                        setKeyDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
-                      }
-                      placeholder={p.has_key ? "•••••••• (reemplazar clave)" : "Pegá tu API Key"}
-                      className="flex-1 rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleSaveKey(p)}
-                      className="rounded-xl bg-accent px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
-                    >
-                      Guardar
-                    </button>
-                  </div>
-                )}
-
-                {/* Alias editables por voz */}
-                <div>
-                  <p className="mb-1.5 text-[11px] font-medium text-text-muted">
-                    Alias de voz (chips):
-                  </p>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {p.aliases.map((alias) => (
-                      <span
-                        key={alias}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border bg-canvas px-2 py-0.5 text-xs text-text-secondary"
-                      >
-                        {alias}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAlias(p, alias)}
-                          className="text-text-muted hover:text-rose-400"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                    <div className="inline-flex items-center gap-1">
-                      <input
-                        type="text"
-                        value={aliasDrafts[p.id] || ""}
-                        onChange={(e) =>
-                          setAliasDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
-                        }
-                        onKeyDown={(e) => e.key === "Enter" && handleAddAlias(p)}
-                        placeholder="+ alias"
-                        className="w-20 rounded-lg border border-border bg-canvas px-2 py-0.5 text-xs text-text-primary"
-                      />
+                    <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => handleAddAlias(p)}
-                        className="rounded-lg border border-border bg-canvas p-1 text-accent hover:border-accent"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveProvider(idx, -1)}
+                        title="Subir prioridad en fallback"
+                        className="rounded-lg border border-border bg-canvas p-1 text-text-muted hover:text-text-primary disabled:opacity-30"
                       >
-                        <Plus className="h-3 w-3" />
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === aiData.providers.length - 1}
+                        onClick={() => handleMoveProvider(idx, 1)}
+                        title="Bajar prioridad en fallback"
+                        className="rounded-lg border border-border bg-canvas p-1 text-text-muted hover:text-text-primary disabled:opacity-30"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={p.requires_key && !p.has_key && !p.enabled}
+                        title={
+                          p.requires_key && !p.has_key
+                            ? "Cargá primero tu API Key para habilitar este proveedor"
+                            : p.enabled
+                            ? "Deshabilitar proveedor"
+                            : "Habilitar proveedor"
+                        }
+                        onClick={async () => {
+                          if (p.requires_key && !p.has_key && !p.enabled) {
+                            onNotice(`Cargá primero la API Key de ${p.name} para habilitarlo.`);
+                            return;
+                          }
+                          await api.updateAiProvider(p.id, { enabled: !p.enabled });
+                          await loadAll();
+                        }}
+                        className={`ml-1 rounded-lg px-2.5 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                          p.enabled && isConfigured
+                            ? "bg-active/15 text-active ring-1 ring-active/30"
+                            : "bg-canvas text-text-muted ring-1 ring-border hover:text-text-primary"
+                        }`}
+                      >
+                        {p.enabled ? "Habilitado" : "Deshabilitado"}
                       </button>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex justify-end border-t border-border pt-2.5">
-                  <button
-                    type="button"
-                    disabled={testingProvider === p.id}
-                    onClick={() => handleTestProvider(p.id)}
-                    className="flex items-center gap-1.5 rounded-xl border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-accent hover:text-text-primary disabled:opacity-50"
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-accent" />
-                    <span>{testingProvider === p.id ? "Probando..." : "Probar conexión"}</span>
-                  </button>
+                  {/* Enlace obtener clave / Guía Ollama */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {p.key_url ? (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenExternalUrl(p.key_url)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-border bg-canvas px-2.5 py-1 text-[11px] font-medium text-accent hover:border-accent"
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        <span>{p.id === "ollama" ? "Descargar Ollama" : "Obtener clave"}</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-text-muted">
+                        Endpoint OpenAI-compatible personalizado
+                      </span>
+                    )}
+
+                    {p.id === "ollama" && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const st = await api.getOllamaStatus();
+                          setOllamaLiveStatus(st);
+                          setOllamaGuide(st);
+                        }}
+                        className="rounded-lg border border-border bg-canvas px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:border-accent hover:text-accent"
+                      >
+                        Guía y modelo recomendado
+                      </button>
+                    )}
+
+                    {p.id === "openrouter" && (
+                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-text-secondary">
+                        <input
+                          type="checkbox"
+                          checked={openRouterFreeOnly}
+                          onChange={(e) => setOpenRouterFreeOnly(e.target.checked)}
+                          className="accent-[#10B981]"
+                        />
+                        <span>Solo modelos :free / $0</span>
+                      </label>
+                    )}
+                  </div>
+
+                  {/* Selector dinámico de modelo (ancho completo, sin campo duplicado) */}
+                  <div className="space-y-2">
+                    <div className="flex gap-2">
+                      <select
+                        title={p.model || "Seleccionar modelo"}
+                        value={
+                          filteredModels.some((m) => m.id === p.model) ? p.model : "__custom__"
+                        }
+                        onChange={async (e) => {
+                          const val = e.target.value;
+                          if (val === "__write_custom__") {
+                            setAdvancedOpen((prev) => ({ ...prev, [p.id]: true }));
+                            return;
+                          }
+                          if (val !== "__custom__") {
+                            await api.updateAiProvider(p.id, { model: val });
+                            await loadAll();
+                          }
+                        }}
+                        className="min-w-0 flex-1 truncate rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary"
+                      >
+                        {filteredModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.id} {m.is_free ? "· GRATIS" : ""}
+                          </option>
+                        ))}
+                        {!filteredModels.some((m) => m.id === p.model) && p.model && (
+                          <option value="__custom__">{p.model}</option>
+                        )}
+                        <option value="__write_custom__">Escribir otro modelo...</option>
+                      </select>
+
+                      <button
+                        type="button"
+                        disabled={refreshingModels === p.id}
+                        onClick={() => handleRefreshModels(p)}
+                        title="Consultar lista real de modelos del proveedor"
+                        className="flex shrink-0 items-center gap-1 rounded-xl border border-border bg-canvas px-3 py-2 text-xs font-medium text-accent hover:border-accent disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${refreshingModels === p.id ? "animate-spin" : ""}`}
+                        />
+                        <span>Actualizar modelos</span>
+                      </button>
+                    </div>
+
+                    {fetchErr && (
+                      <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                        {fetchErr}
+                      </p>
+                    )}
+
+                    {/* Base URL visible SOLO en OpenAI-compatible y Ollama local */}
+                    {p.id === "openai_compatible" && (
+                      <div>
+                        <label className="mb-1 block text-[11px] text-text-muted">
+                          URL base del servidor OpenAI-compatible
+                        </label>
+                        <input
+                          type="text"
+                          key={`url-${p.id}-${p.base_url}`}
+                          defaultValue={p.base_url}
+                          onBlur={(e) => api.updateAiProvider(p.id, { base_url: e.target.value.trim() })}
+                          placeholder="Ej.: https://mi-servidor.com/v1"
+                          className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary placeholder:text-text-muted/70"
+                        />
+                      </div>
+                    )}
+
+                    {p.id === "ollama" && (
+                      <div>
+                        <label className="mb-1 block text-[11px] text-text-muted">
+                          Servidor local de Ollama (en esta PC)
+                        </label>
+                        <input
+                          type="text"
+                          key={`url-${p.id}-${p.base_url}`}
+                          defaultValue={p.base_url || "http://localhost:11434"}
+                          onBlur={(e) =>
+                            api.updateAiProvider(p.id, {
+                              base_url: e.target.value.trim() || "http://localhost:11434",
+                            })
+                          }
+                          placeholder="http://localhost:11434"
+                          className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary placeholder:text-text-muted/70"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* API Key */}
+                  {p.requires_key && (
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        value={keyDrafts[p.id] || ""}
+                        onChange={(e) =>
+                          setKeyDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
+                        }
+                        placeholder={p.has_key ? "•••••••• (reemplazar clave)" : "Pegá tu API Key"}
+                        className="flex-1 rounded-xl border border-border bg-canvas px-3 py-2 text-xs text-text-primary"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveKey(p)}
+                        className="rounded-xl bg-accent px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
+                      >
+                        Guardar
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Alias editables por voz */}
+                  <div>
+                    <p className="mb-1.5 text-[11px] font-medium text-text-muted">
+                      Alias de voz (chips):
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {p.aliases.map((alias) => (
+                        <span
+                          key={alias}
+                          className="inline-flex items-center gap-1 rounded-lg border border-border bg-canvas px-2 py-0.5 text-xs text-text-secondary"
+                        >
+                          {alias}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAlias(p, alias)}
+                            className="text-text-muted hover:text-rose-400"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                      <div className="inline-flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={aliasDrafts[p.id] || ""}
+                          onChange={(e) =>
+                            setAliasDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
+                          }
+                          onKeyDown={(e) => e.key === "Enter" && handleAddAlias(p)}
+                          placeholder="+ alias"
+                          className="w-20 rounded-lg border border-border bg-canvas px-2 py-0.5 text-xs text-text-primary"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleAddAlias(p)}
+                          className="rounded-lg border border-border bg-canvas p-1 text-accent hover:border-accent"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Sección plegable Avanzado (cerrada por defecto): modelo manual + URL base de API */}
+                  <div className="rounded-xl border border-border/70 bg-canvas/40">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAdvancedOpen((prev) => ({ ...prev, [p.id]: !prev[p.id] }))
+                      }
+                      className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-medium text-text-muted hover:text-text-primary"
+                    >
+                      <span>Avanzado</span>
+                      {isAdvOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+
+                    {isAdvOpen && (
+                      <div className="space-y-3 border-t border-border/70 px-3 py-3">
+                        <div>
+                          <label className="mb-1 block text-[11px] text-text-muted">
+                            ID de modelo manual
+                          </label>
+                          <input
+                            type="text"
+                            key={`adv-model-${p.id}-${p.model}`}
+                            defaultValue={p.model}
+                            onBlur={async (e) => {
+                              const nextModel = e.target.value.trim();
+                              if (nextModel && nextModel !== p.model) {
+                                await api.updateAiProvider(p.id, { model: nextModel });
+                                await loadAll();
+                              }
+                            }}
+                            placeholder="Ej.: gemini-2.5-flash"
+                            className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
+                          />
+                        </div>
+
+                        {isOfficialCloud && (
+                          <div>
+                            <div className="mb-1 flex items-center justify-between gap-2">
+                              <label className="text-[11px] text-text-muted">
+                                URL base de la API (uso interno del programa — no es una página web)
+                              </label>
+                              {p.default_base_url && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await api.updateAiProvider(p.id, {
+                                      base_url: p.id === "gemini" ? "" : p.default_base_url,
+                                    });
+                                    await loadAll();
+                                    onNotice(`URL base de ${p.name} restaurada.`);
+                                  }}
+                                  className="shrink-0 text-[10px] font-medium text-accent hover:underline"
+                                >
+                                  Restaurar valor por defecto
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              key={`adv-url-${p.id}-${p.base_url}`}
+                              defaultValue={p.base_url || p.default_base_url || ""}
+                              onBlur={async (e) => {
+                                await api.updateAiProvider(p.id, {
+                                  base_url: e.target.value.trim(),
+                                });
+                                await loadAll();
+                              }}
+                              className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 font-mono text-[11px] text-text-secondary"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+                    {uiState === "cooldown" || uiState === "no_credit" || uiState === "invalid_key" ? (
+                      <button
+                        type="button"
+                        onClick={() => handleRetryProvider(p)}
+                        className="flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Reintentar ahora</span>
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-text-muted">
+                        Lista: {p.models_source === "cache" ? "actualizada" : "base"} ({rawModels.length})
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={testingProvider === p.id}
+                      onClick={() => handleTestProvider(p.id)}
+                      className="flex items-center gap-1.5 rounded-xl border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-accent hover:text-text-primary disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-accent" />
+                      <span>{testingProvider === p.id ? "Probando..." : "Probar conexión"}</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
+      )}
+
+      {ollamaGuide && (
+        <OllamaGuideModal
+          suggestion={ollamaGuide}
+          onClose={() => setOllamaGuide(null)}
+          onDismissSession={() => setOllamaGuide(null)}
+          onNotice={onNotice}
+        />
       )}
 
       {/* TAB 4: Comandos y Pruebas */}
@@ -1051,6 +1570,10 @@ export function VoiceAiPage({
                 <span>Probar frase</span>
               </button>
             </div>
+
+            <p className="mt-2 text-[11px] text-text-muted">
+              Con <strong>Solo simular</strong> activado se muestra qué capa atendería la frase sin ejecutar acciones reales; al desmarcarlo se ejecuta en vivo (Capa 1 local o IA configurada).
+            </p>
 
             {routerResult && (
               <div className="mt-4 rounded-xl border border-border bg-canvas/80 p-4 text-xs">

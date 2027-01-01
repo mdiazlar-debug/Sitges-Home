@@ -9,6 +9,7 @@ interface OverlayPayload {
   state: VoiceEngineState | "response";
   transcript?: string;
   response?: string;
+  speaking?: boolean;
   requires_confirmation?: boolean;
   confirmation_action?: string;
   terminal?: boolean;
@@ -76,6 +77,7 @@ function VoiceOverlayApp() {
           state: nextState,
           transcript: p.transcript,
           response: p.response,
+          speaking: p.speaking ?? nextState === "speaking",
           requires_confirmation: Boolean(p.requires_confirmation),
           confirmation_action: p.confirmation_action,
           terminal: Boolean(p.terminal),
@@ -83,8 +85,8 @@ function VoiceOverlayApp() {
           overlay_test: Boolean(p.overlay_test),
         });
 
-        // Auto-ocultado garantizado en estados terminales o de error/aviso
-        if (nextState === "error" || nextState === "response" || p.terminal || p.overlay_test) {
+        // Auto-ocultado garantizado en estados terminales (cuando ya no está hablando)
+        if ((nextState === "error" || nextState === "response" || p.terminal || p.overlay_test) && !p.speaking) {
           const secs = Math.max(2, Number(p.auto_hide_seconds ?? 6));
           hideTimerRef.current = window.setTimeout(() => {
             void hideSelf();
@@ -167,6 +169,25 @@ function VoiceOverlayApp() {
             )}
           </div>
         </div>
+
+        {data.speaking && (
+          <div className="mt-3 flex justify-end border-t border-[#1E293B] pt-2.5">
+            <button
+              type="button"
+              onMouseDown={() => {
+                void api.stopSpeaking("button");
+              }}
+              onClick={async () => {
+                await api.stopSpeaking("button");
+                void hideSelf();
+              }}
+              className="flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Callar / Detener</span>
+            </button>
+          </div>
+        )}
 
         {isConfirm && (
           <div className="mt-3 flex justify-end gap-2 border-t border-[#1E293B] pt-3">

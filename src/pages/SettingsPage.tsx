@@ -37,6 +37,15 @@ export function SettingsPage({
   const [overlayPos, setOverlayPos] = useState<OverlayPosition>(
     overview?.display_config.overlay_position ?? "top_center"
   );
+  const [latDraft, setLatDraft] = useState<string>(
+    overview?.location?.latitude != null ? String(overview.location.latitude) : ""
+  );
+  const [lonDraft, setLonDraft] = useState<string>(
+    overview?.location?.longitude != null ? String(overview.location.longitude) : ""
+  );
+  const [tzDraft, setTzDraft] = useState<string>(
+    overview?.location?.timezone ?? "America/Argentina/Buenos_Aires"
+  );
   const [autostart, setAutostart] = useState<boolean>(false);
   const [savingDisplays, setSavingDisplays] = useState(false);
   const initializedDisplaysRef = useRef(false);
@@ -61,8 +70,13 @@ export function SettingsPage({
       setTvMon(savedTv);
       setOverlayMon(savedOverlay);
       setOverlayPos(savedPos);
+      if (overview?.location) {
+        setLatDraft(overview.location.latitude != null ? String(overview.location.latitude) : "");
+        setLonDraft(overview.location.longitude != null ? String(overview.location.longitude) : "");
+        setTzDraft(overview.location.timezone || "America/Argentina/Buenos_Aires");
+      }
     }
-  }, [overview?.display_config, savedControl, savedTv, savedOverlay, savedPos]);
+  }, [overview?.display_config, overview?.location, savedControl, savedTv, savedOverlay, savedPos]);
 
   useEffect(() => {
     // Consultar estado de autostart si corre dentro de Tauri v2
@@ -379,6 +393,71 @@ export function SettingsPage({
               <span>Suspender PC</span>
             </button>
           </div>
+        </div>
+      </section>
+
+      {/* Ubicación local para amanecer / atardecer (sin coordenadas hardcodeadas) */}
+      <section className="rounded-2xl border border-border bg-surface p-6">
+        <h2 className="text-lg font-semibold text-text-primary">
+          Ubicación local (para amanecer y atardecer)
+        </h2>
+        <p className="mt-1 text-xs text-text-muted">
+          Ingresá tus coordenadas para programar horarios automáticos al amanecer o atardecer.
+          {overview?.solar?.configured && (
+            <span className="ml-2 text-active">
+              Hoy: amanecer {overview.solar.sunrise_hhmm} · atardecer {overview.solar.sunset_hhmm}
+            </span>
+          )}
+        </p>
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-text-secondary">Latitud</label>
+            <input
+              type="text"
+              value={latDraft}
+              onChange={(e) => setLatDraft(e.target.value)}
+              placeholder="Ej. -34.6037"
+              className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-sm text-text-primary"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-text-secondary">Longitud</label>
+            <input
+              type="text"
+              value={lonDraft}
+              onChange={(e) => setLonDraft(e.target.value)}
+              placeholder="Ej. -58.3816"
+              className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-sm text-text-primary"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-text-secondary">Zona horaria</label>
+            <input
+              type="text"
+              value={tzDraft}
+              onChange={(e) => setTzDraft(e.target.value)}
+              className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-sm text-text-primary"
+            />
+          </div>
+        </div>
+        <div className="mt-4 flex justify-end">
+          <button
+            type="button"
+            onClick={async () => {
+              const { api } = await import("../services/api");
+              const lat = latDraft.trim() === "" ? null : Number(latDraft);
+              const lon = lonDraft.trim() === "" ? null : Number(lonDraft);
+              if ((lat !== null && Number.isNaN(lat)) || (lon !== null && Number.isNaN(lon))) {
+                onNotice("Ingresá valores numéricos válidos de latitud y longitud.");
+                return;
+              }
+              await api.updateLocation({ latitude: lat, longitude: lon, timezone: tzDraft.trim() || "America/Argentina/Buenos_Aires" });
+              onNotice("Ubicación local guardada.");
+            }}
+            className="rounded-xl bg-accent px-5 py-2 text-sm font-semibold text-slate-950 hover:bg-accent-hover"
+          >
+            Guardar ubicación
+          </button>
         </div>
       </section>
 

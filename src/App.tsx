@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppModal } from "./components/AppModal";
+import { OllamaGuideModal } from "./components/OllamaGuideModal";
 import { Sidebar } from "./components/Sidebar";
 import { BRANDING } from "./config/branding";
 import { AppsEditorPage } from "./pages/AppsEditorPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { DomoticsPage } from "./pages/DomoticsPage";
 import { FixturesPage } from "./pages/FixturesPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
+import { ScenesSchedulesPage } from "./pages/ScenesSchedulesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { VoiceAiPage } from "./pages/VoiceAiPage";
 import { api, connectRealtimeSocket } from "./services/api";
@@ -16,6 +19,7 @@ import type {
   LauncherApp,
   LauncherAppPayload,
   NavSection,
+  OllamaSuggestion,
   SystemOverview,
 } from "./types/api";
 
@@ -43,6 +47,8 @@ export function App() {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingApp, setEditingApp] = useState<LauncherApp | null>(null);
+  const [ollamaModal, setOllamaModal] = useState<OllamaSuggestion | null>(null);
+  const ollamaDismissedRef = useRef(false);
   const [modelProgress, setModelProgress] = useState<
     Record<string, { status: string; progress: number; error?: string | null }>
   >({});
@@ -51,6 +57,19 @@ export function App() {
 
   useEffect(() => {
     overviewRef.current = overview;
+    if (!overview || !("__TAURI_INTERNALS__" in window)) return;
+    const listening = Boolean(overview.voice?.running);
+    const micMuted = Boolean(overview.mic_muted);
+    const keepAwake = Boolean(overview.keep_awake?.enabled);
+    const wake = overview.voice?.wake_word || "sitges";
+    const tooltip = micMuted
+      ? "Sitges Home · Mic silenciado"
+      : listening
+        ? `Sitges Home · Escuchando "${wake}"`
+        : "Sitges Home · Voz en pausa";
+    void import("@tauri-apps/api/core").then(({ invoke }) => {
+      void invoke("update_tray_state", { listening, micMuted, keepAwake, tooltip });
+    });
   }, [overview]);
 
   const resolveOverlayMonitor = useCallback((overrideMonitorId?: string | null) => {
@@ -130,6 +149,7 @@ export function App() {
         } else if (event === "voice_state" && payload && typeof payload === "object") {
           const p = payload as {
             state?: string;
+            speaking?: boolean;
             terminal?: boolean;
             auto_hide_seconds?: number;
             overlay_test?: boolean;
@@ -171,7 +191,7 @@ export function App() {
                 });
               });
 
-              if (p.state === "error" || p.state === "response" || p.terminal || p.overlay_test) {
+              if ((p.state === "error" || p.state === "response" || p.terminal || p.overlay_test) && !p.speaking) {
                 const secs = Math.max(
                   2,
                   Number(
@@ -196,7 +216,24 @@ export function App() {
           if (!p.overlay_test) {
             refreshAll();
           }
-        } else if (event === "fixture_updated" || event === "mic_state") {
+        } else if (event === "ai_notice" && payload && typeof payload === "object") {
+          const p = payload as {
+            type?: string;
+            message?: string;
+            ollama_suggestion?: OllamaSuggestion;
+          };
+          if (p.message) {
+            showNotice(p.message);
+          }
+          if (p.type === "ollama_suggestion" && p.ollama_suggestion && !ollamaDismissedRef.current) {
+            setOllamaModal(p.ollama_suggestion);
+          }
+        } else if (
+          event === "fixture_updated" ||
+          event === "mic_state" ||
+          event === "timers_updated" ||
+          event === "scene_executed"
+        ) {
           refreshAll();
         }
       },
@@ -211,6 +248,7 @@ export function App() {
   }, [refreshAll]);
 
   useEffect(() => {
+    let unlistenListen: (() => void) | undefined;
     let unlistenMic: (() => void) | undefined;
     let unlistenKa: (() => void) | undefined;
 
@@ -218,17 +256,17 @@ export function App() {
       if (!("__TAURI_INTERNALS__" in window)) return;
       try {
         const { listen } = await import("@tauri-apps/api/event");
-        unlistenMic = await listen("tray:toggle-mic", () => {
-          setOverview((prev) => {
-            const next = !(prev?.mic_muted ?? false);
-            void api.setMicMute(next);
-            return prev ? { ...prev, mic_muted: next } : prev;
-          });
+        unlistenListen = await listen("tray:toggle-listen", () => {
+          const isRunning = Boolean(overviewRef.current?.voice?.running);
+          void (isRunning ? api.stopVoice() : api.startVoice()).then(() => refreshAll());
         });
-        unlistenKa = await listen("tray:pause-keep-awake", () => {
-          void api.setKeepAwake({ enabled: false }).then((status) => {
-            setOverview((prev) => (prev ? { ...prev, keep_awake: status } : prev));
-          });
+        unlistenMic = await listen("tray:toggle-mic", () => {
+          const next = !(overviewRef.current?.mic_muted ?? false);
+          void api.setMicMute(next).then(() => refreshAll());
+        });
+        unlistenKa = await listen("tray:toggle-keep-awake", () => {
+          const next = !(overviewRef.current?.keep_awake?.enabled ?? false);
+          void api.setKeepAwake({ enabled: next }).then(() => refreshAll());
         });
       } catch {
         // Ignorar fuera de Tauri
@@ -236,10 +274,11 @@ export function App() {
     };
     bindTrayEvents();
     return () => {
+      unlistenListen?.();
       unlistenMic?.();
       unlistenKa?.();
     };
-  }, []);
+  }, [refreshAll]);
 
   const handleLaunchApp = async (app: LauncherApp) => {
     try {
@@ -331,6 +370,49 @@ export function App() {
     showNotice(res.muted ? "Micrófono silenciado." : "Micrófono habilitado.");
   };
 
+  const handleToggleVoiceListening = async () => {
+    if (overview?.voice?.running) {
+      await api.stopVoice();
+      showNotice("Escucha continua detenida.");
+    } else {
+      const res = await api.startVoice();
+      showNotice(res.ok ? "Escucha continua activada." : res.error || "Descargá primero el modelo Vosk.");
+    }
+    await refreshAll();
+  };
+
+  const handlePushToTalkFromDashboard = async () => {
+    if (overview?.voice?.state === "recording") {
+      await api.pttStop();
+    } else {
+      try {
+        await api.pttStart();
+      } catch (err) {
+        showNotice(err instanceof Error ? err.message : "Error abriendo micrófono.");
+      }
+    }
+  };
+
+  const handleRunQuickScene = async (sceneId: string) => {
+    const res = await api.runScene(sceneId);
+    showNotice(res.ok ? `Escena "${res.scene}" ejecutada.` : res.error || "Error ejecutando escena.");
+    await refreshAll();
+  };
+
+  const handleQuickDomoticsToggle = async (provider: string, id: string, on: boolean) => {
+    try {
+      let res: { ok: boolean; error?: string } = { ok: true };
+      if (provider === "tuya_lan") res = await api.tuyaPower(id, on);
+      else if (provider === "sonoff_lan") res = await api.sonoffPower(id, on);
+      else if (provider === "wake_on_lan" && on) res = await api.wolWake(id);
+      else if (provider === "home_assistant") res = await api.haEntityAction(id, on ? "turn_on" : "turn_off");
+      showNotice(res.ok ? (on ? "Encendido." : "Apagado.") : res.error || "No se pudo ejecutar la acción.");
+      await refreshAll();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Error controlando dispositivo.");
+    }
+  };
+
   const handleToggleFixture = async (fixtureId: string, enabled: boolean) => {
     await api.toggleFixture(fixtureId, enabled);
     const res = await api.listFixtures();
@@ -381,8 +463,14 @@ export function App() {
             onToggleMute={handleToggleMute}
             onToggleKeepAwake={handleToggleKeepAwake}
             onToggleMicMute={handleToggleMicMute}
+            onToggleVoiceListening={handleToggleVoiceListening}
+            onPushToTalk={handlePushToTalkFromDashboard}
+            onRunQuickScene={handleRunQuickScene}
+            onQuickDomoticsToggle={handleQuickDomoticsToggle}
             onGoToSettings={() => setSection("settings")}
             onGoToVoice={() => setSection("voice_ai")}
+            onGoToDomotica={() => setSection("domotica")}
+            onGoToScenes={() => setSection("scenes")}
           />
         )}
 
@@ -420,6 +508,14 @@ export function App() {
           />
         )}
 
+        {section === "domotica" && (
+          <DomoticsPage onNotice={showNotice} onRefreshGlobal={refreshAll} />
+        )}
+
+        {section === "scenes" && (
+          <ScenesSchedulesPage onNotice={showNotice} onRefreshGlobal={refreshAll} />
+        )}
+
         {section === "voice_ai" && (
           <VoiceAiPage
             voiceStatus={overview?.voice ?? null}
@@ -429,9 +525,7 @@ export function App() {
           />
         )}
 
-        {(section === "domotica" || section === "scenes" || section === "remote") && (
-          <PlaceholderPage section={section} />
-        )}
+        {section === "remote" && <PlaceholderPage section="remote" />}
 
         {/* Toast de estado */}
         {notice && (
@@ -446,6 +540,18 @@ export function App() {
           initial={editingApp}
           onClose={() => setModalOpen(false)}
           onSave={handleSaveApp}
+        />
+      )}
+
+      {ollamaModal && (
+        <OllamaGuideModal
+          suggestion={ollamaModal}
+          onClose={() => setOllamaModal(null)}
+          onDismissSession={() => {
+            ollamaDismissedRef.current = true;
+            setOllamaModal(null);
+          }}
+          onNotice={showNotice}
         />
       )}
     </div>

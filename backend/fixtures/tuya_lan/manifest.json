@@ -1,0 +1,16 @@
+{
+  "id": "tuya_lan",
+  "name": "Tuya / Smart Life LAN",
+  "version": "1.0.0",
+  "description": "Control local directo de luces, enchufes e interruptores Tuya/Smart Life por red LAN sin depender de la nube.",
+  "category": "domotics",
+  "enabled_by_default": true,
+  "permissions": ["network.lan", "secrets.keyring"],
+  "settings_schema": {},
+  "ui_card": {
+    "icon": "lightbulb",
+    "accent": "#0EA5E9",
+    "section": "domotica"
+  },
+  "voice_triggers": ["prendé", "prende", "encendé", "enciende", "apagá", "apaga"]
+}

@@ -24,3 +24,12 @@ edge-tts>=7.0.0
 # Fase 2 - Multi-IA BYOK
 google-genai>=1.0.0
 openai>=1.50.0
+
+# Fase 3 - Domótica nativa y Scheduler solar
+tinytuya>=1.15.0
+tuya-device-sharing-sdk>=0.2.15
+qrcode>=8.0
+androidtvremote2>=0.3.0
+astral>=3.2
+APScheduler>=3.10.0
+tzdata>=2024.1

@@ -1,4 +1,5 @@
 import type {
+  AIModelOption,
   AIProviderInfo,
   AIProvidersResponse,
   AuthStatus,
@@ -7,11 +8,19 @@ import type {
   KeepAwakeStatus,
   LauncherApp,
   LauncherAppPayload,
+  LocationConfig,
   MediaSessionInfo,
   MicrophoneInfo,
   MonitorInfo,
+  OllamaSuggestion,
   RouterTestResult,
+  SceneItem,
+  ScheduleItem,
+  SolarInfo,
+  StopwatchLogItem,
+  StopwatchStatus,
   SystemOverview,
+  TimerItem,
   TtsVoicesResponse,
   VoiceConfig,
   VoiceModelInfo,
@@ -57,6 +66,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ muted }),
     }),
+  openExternalUrl: (url: string) =>
+    request<{ ok: boolean; url: string; error?: string }>("/api/system/open-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
 
   // Fixtures
   listFixtures: () => request<{ fixtures: FixtureInfo[] }>("/api/fixtures"),
@@ -92,6 +106,31 @@ export const api = {
       `/api/fixtures/launcher/apps/${appId}/launch`,
       { method: "POST" }
     ),
+  fetchAppIcon: (url: string) =>
+    request<{ ok: boolean; filename: string; url: string }>("/api/fixtures/launcher/fetch-icon", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  uploadAppIcon: async (file: File): Promise<{ ok: boolean; filename: string; url: string }> => {
+    const resp = await fetch(`${API_BASE}/api/fixtures/launcher/upload-icon`, {
+      method: "POST",
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+    });
+    if (!resp.ok) {
+      let msg = `Error HTTP ${resp.status}`;
+      try {
+        const j = await resp.json();
+        if (j?.detail) msg = String(j.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return (await resp.json()) as { ok: boolean; filename: string; url: string };
+  },
+  getAppIconUrl: (filename: string) =>
+    `${API_BASE}/api/fixtures/launcher/icons/${encodeURIComponent(filename)}`,
 
   // Media keys + Windows SMTC
   getMediaSession: () => request<MediaSessionInfo>("/api/fixtures/media_keys/session"),
@@ -145,6 +184,11 @@ export const api = {
       "/api/voice/push-to-talk/stop",
       { method: "POST" }
     ),
+  stopSpeaking: (reason = "button") =>
+    request<{ ok: boolean; stopped: boolean }>("/api/voice/stop-speaking", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
 
   getTtsVoices: () => request<TtsVoicesResponse>("/api/voice/tts/voices"),
   testOverlayPosition: (payload?: { monitor_id?: string | null; overlay_position?: string | null }) =>
@@ -203,6 +247,212 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ prefixes }),
     }),
+  refreshAiModels: (providerId: string) =>
+    request<{
+      ok: boolean;
+      provider_id: string;
+      source: "live" | "cache" | "fallback";
+      updated_at?: string | null;
+      models: AIModelOption[];
+      error?: string;
+    }>(`/api/ai/providers/${providerId}/models/refresh`, { method: "POST" }),
+  retryAiProvider: (providerId: string) =>
+    request<{ ok: boolean; provider: AIProviderInfo }>(`/api/ai/providers/${providerId}/retry`, {
+      method: "POST",
+    }),
+  setAiPriority: (order: string[]) =>
+    request<{ priority_order: string[] }>("/api/ai/priority", {
+      method: "PUT",
+      body: JSON.stringify({ order }),
+    }),
+  setAiFallbackSettings: (payload: { auto_fallback?: boolean; fallback_tts_notice?: boolean }) =>
+    request<{ auto_fallback: boolean; fallback_tts_notice: boolean }>("/api/ai/fallback", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  getOllamaStatus: () => request<OllamaSuggestion>("/api/ai/ollama/status"),
+
+  // Phase 3: Location, Domotics, Scenes, Schedules & Timers
+  updateLocation: (loc: LocationConfig) =>
+    request<{ section: string; value: LocationConfig }>("/api/config/location", {
+      method: "PATCH",
+      body: JSON.stringify(loc),
+    }),
+
+  // Tuya LAN
+  listTuyaDevices: () => request<{ devices: Array<Record<string, unknown>> }>("/api/fixtures/tuya_lan/devices"),
+  createTuyaDevice: (payload: Record<string, unknown>) =>
+    request<{ device: Record<string, unknown> }>("/api/fixtures/tuya_lan/devices", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateTuyaDevice: (id: string, payload: Record<string, unknown>) =>
+    request<{ device: Record<string, unknown> }>(`/api/fixtures/tuya_lan/devices/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  importTuyaJson: (devices: Array<Record<string, unknown>>) =>
+    request<{ ok: boolean; imported: number }>("/api/fixtures/tuya_lan/import-json", {
+      method: "POST",
+      body: JSON.stringify({ devices }),
+    }),
+  smartlifeStatus: () =>
+    request<{ linked: boolean; user_code: string | null; mode_note: string }>(
+      "/api/fixtures/tuya_lan/smartlife/status"
+    ),
+  smartlifeQrStart: (user_code: string, client_id?: string) =>
+    request<{ ok: boolean; token?: string; qr_svg?: string; message?: string; error?: string }>(
+      "/api/fixtures/tuya_lan/smartlife/qr/start",
+      { method: "POST", body: JSON.stringify({ user_code, client_id: client_id || null }) }
+    ),
+  smartlifeQrPoll: (token: string, user_code: string, client_id?: string) =>
+    request<{ ok: boolean; linked: boolean; imported?: number; message?: string; error?: string }>(
+      "/api/fixtures/tuya_lan/smartlife/qr/poll",
+      { method: "POST", body: JSON.stringify({ token, user_code, client_id: client_id || null }) }
+    ),
+  smartlifeSync: () =>
+    request<{ ok: boolean; imported?: number; devices?: Array<Record<string, unknown>>; error?: string }>(
+      "/api/fixtures/tuya_lan/smartlife/sync",
+      { method: "POST" }
+    ),
+  smartlifeRefresh: () =>
+    request<{ ok: boolean; imported?: number; devices?: Array<Record<string, unknown>>; error?: string }>(
+      "/api/fixtures/tuya_lan/smartlife/refresh",
+      { method: "POST" }
+    ),
+  smartlifeUnlink: () =>
+    request<{ ok: boolean; linked: boolean }>("/api/fixtures/tuya_lan/smartlife/unlink", {
+      method: "DELETE",
+    }),
+  deleteTuyaDevice: (id: string) =>
+    request<{ deleted: string }>(`/api/fixtures/tuya_lan/devices/${id}`, { method: "DELETE" }),
+  tuyaPower: (id: string, on: boolean) =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/tuya_lan/devices/${id}/power`, {
+      method: "POST",
+      body: JSON.stringify({ on }),
+    }),
+  tuyaBrightness: (id: string, level: number) =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/tuya_lan/devices/${id}/brightness`, {
+      method: "POST",
+      body: JSON.stringify({ level }),
+    }),
+  tuyaScan: () =>
+    request<{ ok: boolean; found: Array<Record<string, unknown>>; error?: string }>(
+      "/api/fixtures/tuya_lan/scan",
+      { method: "POST" }
+    ),
+
+  // Sonoff LAN
+  listSonoffDevices: () => request<{ devices: Array<Record<string, unknown>> }>("/api/fixtures/sonoff_lan/devices"),
+  createSonoffDevice: (payload: Record<string, unknown>) =>
+    request<{ device: Record<string, unknown> }>("/api/fixtures/sonoff_lan/devices", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteSonoffDevice: (id: string) =>
+    request<{ deleted: string }>(`/api/fixtures/sonoff_lan/devices/${id}`, { method: "DELETE" }),
+  sonoffPower: (id: string, on: boolean) =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/sonoff_lan/devices/${id}/power`, {
+      method: "POST",
+      body: JSON.stringify({ on }),
+    }),
+
+  // Android TV / TCL
+  listAndroidTvs: () => request<{ tvs: Array<Record<string, unknown>> }>("/api/fixtures/android_tv/tvs"),
+  createAndroidTv: (payload: Record<string, unknown>) =>
+    request<{ tv: Record<string, unknown> }>("/api/fixtures/android_tv/tvs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteAndroidTv: (id: string) =>
+    request<{ deleted: string }>(`/api/fixtures/android_tv/tvs/${id}`, { method: "DELETE" }),
+  androidTvPairStart: (id: string) =>
+    request<{ ok: boolean; message?: string; error?: string }>(`/api/fixtures/android_tv/tvs/${id}/pair/start`, {
+      method: "POST",
+    }),
+  androidTvPairFinish: (id: string, pin: string) =>
+    request<{ ok: boolean; paired?: boolean; message?: string; error?: string }>(
+      `/api/fixtures/android_tv/tvs/${id}/pair/finish`,
+      { method: "POST", body: JSON.stringify({ pin }) }
+    ),
+  androidTvKey: (id: string, key: string) =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/android_tv/tvs/${id}/key`, {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    }),
+
+  // Wake-on-LAN
+  listWolDevices: () => request<{ devices: Array<Record<string, unknown>> }>("/api/fixtures/wake_on_lan/devices"),
+  createWolDevice: (payload: Record<string, unknown>) =>
+    request<{ device: Record<string, unknown> }>("/api/fixtures/wake_on_lan/devices", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteWolDevice: (id: string) =>
+    request<{ deleted: string }>(`/api/fixtures/wake_on_lan/devices/${id}`, { method: "DELETE" }),
+  wolWake: (id: string) =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/wake_on_lan/devices/${id}/wake`, {
+      method: "POST",
+    }),
+
+  // Home Assistant (optional)
+  getHaConfig: () =>
+    request<{ url: string; has_token: boolean; entities_count: number }>("/api/fixtures/home_assistant/config"),
+  saveHaConfig: (url: string, token?: string) =>
+    request<{ url: string; has_token: boolean; entities_count: number }>("/api/fixtures/home_assistant/config", {
+      method: "PUT",
+      body: JSON.stringify({ url, token }),
+    }),
+  testHa: () => request<{ ok: boolean; message?: string; error?: string }>("/api/fixtures/home_assistant/test", { method: "POST" }),
+  syncHa: () =>
+    request<{ ok: boolean; imported?: number; entities: Array<Record<string, unknown>>; error?: string }>(
+      "/api/fixtures/home_assistant/sync",
+      { method: "POST" }
+    ),
+  listHaEntities: () => request<{ entities: Array<Record<string, unknown>> }>("/api/fixtures/home_assistant/entities"),
+  haEntityAction: (entityId: string, action: "turn_on" | "turn_off" | "toggle") =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/home_assistant/entities/${entityId}/action`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
+
+  // Scenes, Schedules, Solar & Timers
+  listScenes: () => request<{ scenes: SceneItem[] }>("/api/scenes"),
+  createScene: (payload: Partial<SceneItem>) =>
+    request<{ scene: SceneItem }>("/api/scenes", { method: "POST", body: JSON.stringify(payload) }),
+  updateScene: (id: string, payload: Partial<SceneItem>) =>
+    request<{ scene: SceneItem }>(`/api/scenes/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
+  deleteScene: (id: string) => request<{ deleted: string }>(`/api/scenes/${id}`, { method: "DELETE" }),
+  runScene: (id: string) => request<{ ok: boolean; scene?: string; error?: string }>(`/api/scenes/${id}/run`, { method: "POST" }),
+
+  listSchedules: () => request<{ schedules: ScheduleItem[]; solar: SolarInfo }>("/api/schedules"),
+  createSchedule: (payload: Partial<ScheduleItem>) =>
+    request<{ schedule: ScheduleItem }>("/api/schedules", { method: "POST", body: JSON.stringify(payload) }),
+  updateSchedule: (id: string, payload: Partial<ScheduleItem>) =>
+    request<{ schedule: ScheduleItem }>(`/api/schedules/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
+  deleteSchedule: (id: string) => request<{ deleted: string }>(`/api/schedules/${id}`, { method: "DELETE" }),
+  runSchedule: (id: string) => request<{ ok: boolean }>(`/api/schedules/${id}/run`, { method: "POST" }),
+
+  listTimers: (onlyActive = false) => request<{ timers: TimerItem[] }>(`/api/timers?only_active=${onlyActive}`),
+  createTimer: (duration_seconds: number, label = "", action: Record<string, unknown> = {}) =>
+    request<{ timer: TimerItem }>("/api/timers", {
+      method: "POST",
+      body: JSON.stringify({ duration_seconds, label, action }),
+    }),
+  cancelTimer: (id: string) => request<{ ok: boolean }>(`/api/timers/${id}`, { method: "DELETE" }),
+
+  // Stopwatch
+  getStopwatch: () => request<StopwatchStatus>("/api/stopwatch"),
+  startStopwatch: (label = "") =>
+    request<StopwatchStatus>("/api/stopwatch/start", {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    }),
+  stopStopwatch: () =>
+    request<{ ok: boolean; entry?: StopwatchLogItem; status: StopwatchStatus; error?: string }>("/api/stopwatch/stop", {
+      method: "POST",
+    }),
+  deleteStopwatchLog: (id: string) => request<{ deleted: string }>(`/api/stopwatch/logs/${id}`, { method: "DELETE" }),
 
   // System PC
   setVolume: (level: number) =>

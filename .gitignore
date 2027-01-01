@@ -16,12 +16,16 @@ src-tauri/binaries/
 *.nsis
 
 # Datos locales y secretos
+subir.bat
 .env
 .env.local
 *.db
 *.sqlite3
 *.sitgesbackup
 backend/data/
+devices.json
+tinytuya.json
+snapshot.json
 
 # IDE / OS
 .vscode/

@@ -16,12 +16,14 @@ import {
   Play,
   PlayCircle,
   Plus,
+  Radio,
   RotateCcw,
   RotateCw,
   Settings2,
   SkipBack,
   SkipForward,
   Sparkles,
+  Square,
   Terminal,
   Tv,
   Volume2,
@@ -29,6 +31,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import { api } from "../services/api";
 import type { LauncherApp, SystemOverview } from "../types/api";
 
 interface DashboardPageProps {
@@ -44,8 +47,14 @@ interface DashboardPageProps {
   onToggleMute: () => Promise<void>;
   onToggleKeepAwake: () => Promise<void>;
   onToggleMicMute: () => Promise<void>;
+  onToggleVoiceListening: () => Promise<void>;
+  onPushToTalk: () => Promise<void>;
+  onRunQuickScene: (sceneId: string) => Promise<void>;
+  onQuickDomoticsToggle: (provider: string, id: string, on: boolean) => Promise<void>;
   onGoToSettings: () => void;
   onGoToVoice: () => void;
+  onGoToDomotica: () => void;
+  onGoToScenes: () => void;
 }
 
 const APP_ICONS: Record<string, typeof Tv> = {
@@ -69,12 +78,19 @@ export function DashboardPage({
   onToggleMute,
   onToggleKeepAwake,
   onToggleMicMute,
+  onToggleVoiceListening,
+  onPushToTalk,
+  onRunQuickScene,
+  onQuickDomoticsToggle,
   onGoToSettings,
   onGoToVoice,
+  onGoToDomotica,
+  onGoToScenes,
 }: DashboardPageProps) {
   const [now, setNow] = useState(() => new Date());
   const [online, setOnline] = useState(() => navigator.onLine);
   const [launchingId, setLaunchingId] = useState<string | null>(null);
+  const [failedIcons, setFailedIcons] = useState<Record<string, boolean>>({});
   const [localVolume, setLocalVolume] = useState<number>(overview?.volume.level ?? 50);
 
   useEffect(() => {
@@ -144,47 +160,89 @@ export function DashboardPage({
 
   return (
     <div className="mx-auto flex h-full max-w-[1440px] flex-col gap-5">
-      {/* Franja superior: hora, red, clima placeholder, micrófono y monitor TV */}
-      <header className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-border bg-surface px-6 py-4">
-        <div className="flex items-baseline gap-4">
-          <span className="text-4xl font-bold tracking-tight text-text-primary tabular-nums">
-            {timeString}
-          </span>
-          <span className="text-sm font-medium text-text-secondary">{dateString}</span>
+      {/* Franja superior: fila 1 = hora/fecha + acciones de voz; fila 2 = pastillas informativas */}
+      <header className="flex flex-col gap-3 rounded-2xl border border-border bg-surface px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-baseline gap-4">
+            <span className="text-4xl font-bold tracking-tight text-text-primary tabular-nums">
+              {timeString}
+            </span>
+            <span className="text-sm font-medium text-text-secondary">{dateString}</span>
+          </div>
+
+          {/* Botones de acción de voz arriba a la derecha */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleVoiceListening}
+              title={overview?.voice?.running ? "Detener escucha continua" : "Activar escucha continua"}
+              className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                overview?.voice?.running
+                  ? "bg-active text-slate-950 hover:bg-emerald-400"
+                  : "bg-accent text-slate-950 hover:bg-accent-hover"
+              }`}
+            >
+              {overview?.voice?.running ? <Square className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              <span>{overview?.voice?.running ? "Detener" : "Escuchar"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onPushToTalk}
+              title="Pulsar para hablar (también interrumpe si está respondiendo)"
+              className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
+                voiceState === "recording"
+                  ? "border-rose-500 bg-rose-500/20 text-rose-200 animate-pulse"
+                  : "border-border bg-canvas/80 text-text-secondary hover:border-accent/60 hover:text-text-primary"
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              <span>Hablar</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleMicMute}
+              title={micMuted ? "Activar micrófono" : "Silenciar micrófono"}
+              className={`rounded-xl border p-2 transition ${
+                micMuted
+                  ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                  : "border-border bg-canvas/80 text-text-secondary hover:border-accent/60 hover:text-text-primary"
+              }`}
+            >
+              {micMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Widget placeholder clima */}
+        {/* Fila inferior: exclusivamente pastillas informativas */}
+        <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
           <div
             title="Widget de clima configurable en fases posteriores"
-            className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3.5 py-2 text-xs text-text-secondary"
+            className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3 py-1.5 text-xs text-text-secondary"
           >
-            <CloudSun className="h-4 w-4 text-accent" />
+            <CloudSun className="h-3.5 w-3.5 text-accent" />
             <span>Clima local · --°C</span>
           </div>
 
-          {/* Estado de red */}
-          <div className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3 py-1.5 text-xs">
             {online ? (
               <>
-                <Wifi className="h-4 w-4 text-active" />
+                <Wifi className="h-3.5 w-3.5 text-active" />
                 <span className="text-text-secondary">En línea</span>
               </>
             ) : (
               <>
-                <WifiOff className="h-4 w-4 text-amber-400" />
+                <WifiOff className="h-3.5 w-3.5 text-amber-400" />
                 <span className="text-amber-300">Sin conexión</span>
               </>
             )}
           </div>
 
-          {/* Badge monitor TV detectado */}
           <button
             type="button"
             onClick={onGoToSettings}
-            className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3.5 py-2 text-xs text-text-secondary transition hover:border-accent/60 hover:text-text-primary"
+            className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3 py-1.5 text-xs text-text-secondary transition hover:border-accent/60 hover:text-text-primary"
           >
-            <Monitor className="h-4 w-4 text-accent" />
+            <Monitor className="h-3.5 w-3.5 text-accent" />
             <span>
               {tvMonitor
                 ? `TV: ${tvMonitor.width}×${tvMonitor.height}`
@@ -192,32 +250,21 @@ export function DashboardPage({
             </span>
           </button>
 
-          {/* Estado real del motor de voz (Fase 2) */}
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onGoToVoice}
-              title="Abrir configuración de Voz e IAs"
-              className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                micMuted || voiceState === "muted"
-                  ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                  : voiceState === "listening" || voiceState === "speaking" || voiceState === "recording"
-                    ? "border-active/40 bg-active/10 text-active"
-                    : "border-border bg-canvas/80 text-text-secondary hover:border-accent/60 hover:text-text-primary"
-              }`}
-            >
-              {micMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-              <span>{voiceBadgeText}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onToggleMicMute}
-              title={micMuted ? "Activar micrófono" : "Silenciar micrófono"}
-              className="rounded-xl border border-border bg-canvas/80 p-2 text-text-secondary hover:border-accent/60 hover:text-text-primary"
-            >
-              {micMuted ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onGoToVoice}
+            title="Abrir configuración de Voz e IAs"
+            className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+              micMuted || voiceState === "muted"
+                ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                : voiceState === "listening" || voiceState === "speaking" || voiceState === "recording"
+                  ? "border-active/40 bg-active/10 text-active"
+                  : "border-border bg-canvas/80 text-text-secondary hover:border-accent/60 hover:text-text-primary"
+            }`}
+          >
+            {micMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+            <span>{voiceBadgeText}</span>
+          </button>
         </div>
       </header>
 
@@ -263,13 +310,24 @@ export function DashboardPage({
               >
                 <div className="flex items-start justify-between gap-3">
                   <div
-                    className="flex h-12 w-12 items-center justify-center rounded-xl border border-white/10"
+                    className="flex h-12 w-12 items-center justify-center overflow-hidden rounded-xl border border-white/10"
                     style={{
                       backgroundColor: `${app.accent || "#0EA5E9"}22`,
                       color: app.accent || "#0EA5E9",
                     }}
                   >
-                    <Icon className="h-6 w-6" />
+                    {app.custom_icon && !failedIcons[app.id] ? (
+                      <img
+                        src={api.getAppIconUrl(app.custom_icon)}
+                        alt={app.name}
+                        className="h-8 w-8 object-contain"
+                        onError={() =>
+                          setFailedIcons((prev) => ({ ...prev, [app.id]: true }))
+                        }
+                      />
+                    ) : (
+                      <Icon className="h-6 w-6" />
+                    )}
                   </div>
                   <span className="rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary">
                     {displayLabel(app)}
@@ -455,51 +513,143 @@ export function DashboardPage({
         </div>
       </section>
 
-      {/* Bloques compactos preparados para Fases 2–3 */}
+      {/* Widgets reales de Fase 3: Domótica rápida, Escenas rápidas y Próximo horario / Temporizadores */}
       <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <div className="rounded-2xl border border-border/80 bg-surface/70 p-4">
+        {/* Domótica rápida */}
+        <div className="rounded-2xl border border-border bg-surface p-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
               <Lightbulb className="h-4 w-4 text-accent" />
               <span>Domótica rápida</span>
             </div>
-            <span className="rounded-md bg-canvas px-2 py-0.5 text-[10px] text-text-muted">
-              Fase 3
-            </span>
+            <button
+              type="button"
+              onClick={onGoToDomotica}
+              className="text-[11px] font-medium text-accent hover:underline"
+            >
+              Configurar
+            </button>
           </div>
-          <p className="mt-2 text-xs text-text-muted">
-            Accesos directos para luces Tuya LAN, enchufes Sonoff, TV TCL y Wake-on-LAN.
-          </p>
+          {overview?.domotics_favorites && overview.domotics_favorites.length > 0 ? (
+            <div className="mt-3 space-y-2">
+              {overview.domotics_favorites.slice(0, 3).map((dev) => (
+                <div key={dev.id} className="flex items-center justify-between rounded-xl bg-canvas/70 px-3 py-2 text-xs">
+                  <div className="min-w-0 pr-2">
+                    <span className="block truncate font-medium text-text-primary">{dev.name}</span>
+                    {typeof dev.is_on === "boolean" && (
+                      <span className={`text-[10px] ${dev.is_on ? "text-active" : "text-text-muted"}`}>
+                        {dev.is_on ? "Encendido" : "Apagado"}
+                      </span>
+                    )}
+                  </div>
+                  {dev.supports_power !== false ? (
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onQuickDomoticsToggle(dev.provider, dev.id, true)}
+                        className={`rounded px-2 py-0.5 font-semibold ${
+                          dev.is_on === true
+                            ? "bg-active text-slate-950"
+                            : "bg-surface text-text-secondary hover:text-active"
+                        }`}
+                      >
+                        ON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onQuickDomoticsToggle(dev.provider, dev.id, false)}
+                        className={`rounded px-2 py-0.5 font-semibold ${
+                          dev.is_on === false
+                            ? "bg-rose-500/20 text-rose-200"
+                            : "bg-surface text-text-secondary hover:text-text-primary"
+                        }`}
+                      >
+                        OFF
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] text-text-muted">IR / Sensor</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="mt-3 text-xs text-text-muted">
+              Todavía no tenés dispositivos favoritos. Agregá luces Tuya, Sonoff o equipos WoL desde Domótica.
+            </p>
+          )}
         </div>
 
-        <div className="rounded-2xl border border-border/80 bg-surface/70 p-4">
+        {/* Escenas rápidas */}
+        <div className="rounded-2xl border border-border bg-surface p-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
               <Sparkles className="h-4 w-4 text-accent" />
               <span>Escenas rápidas</span>
             </div>
-            <span className="rounded-md bg-canvas px-2 py-0.5 text-[10px] text-text-muted">
-              Fase 3
-            </span>
+            <button
+              type="button"
+              onClick={onGoToScenes}
+              className="text-[11px] font-medium text-accent hover:underline"
+            >
+              Ver todas
+            </button>
           </div>
-          <p className="mt-2 text-xs text-text-muted">
-            Macros en un toque como &ldquo;Modo Cine&rdquo; o &ldquo;Buenas Noches&rdquo;.
-          </p>
+          {overview?.scenes_quick && overview.scenes_quick.length > 0 ? (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {overview.scenes_quick.map((sc) => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => onRunQuickScene(sc.id)}
+                  className="rounded-xl border border-border bg-canvas/80 px-3 py-2 text-xs font-semibold text-text-primary transition hover:border-accent hover:text-accent"
+                >
+                  {sc.name}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="mt-3 text-xs text-text-muted">
+              Activá una plantilla (como &ldquo;Modo Cine&rdquo;) o creá tu primera escena en Escenas y Horarios.
+            </p>
+          )}
         </div>
 
-        <div className="rounded-2xl border border-border/80 bg-surface/70 p-4">
+        {/* Horarios y Temporizadores */}
+        <div className="rounded-2xl border border-border bg-surface p-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
               <CalendarClock className="h-4 w-4 text-accent" />
               <span>Horarios y temporizadores</span>
             </div>
-            <span className="rounded-md bg-canvas px-2 py-0.5 text-[10px] text-text-muted">
-              Fase 3
-            </span>
+            <button
+              type="button"
+              onClick={onGoToScenes}
+              className="text-[11px] font-medium text-accent hover:underline"
+            >
+              Administrar
+            </button>
           </div>
-          <p className="mt-2 text-xs text-text-muted">
-            Programación por horario, amanecer/atardecer local y temporizadores por voz.
-          </p>
+          <div className="mt-3 space-y-2 text-xs">
+            {overview?.active_timers && overview.active_timers.length > 0 ? (
+              overview.active_timers.slice(0, 2).map((tm) => (
+                <div key={tm.id} className="flex items-center justify-between rounded-xl bg-canvas/70 px-3 py-2">
+                  <span className="truncate text-text-primary">{tm.label || "Temporizador"}</span>
+                  <span className="font-semibold tabular-nums text-accent">
+                    {Math.ceil(tm.remaining_seconds / 60)} min
+                  </span>
+                </div>
+              ))
+            ) : overview?.next_schedule ? (
+              <div className="rounded-xl bg-canvas/70 px-3 py-2 text-text-secondary">
+                Próximo: <strong className="text-text-primary">{overview.next_schedule.name}</strong>
+              </div>
+            ) : (
+              <p className="text-text-muted">
+                Sin temporizadores activos ni horarios próximos. Probá decir &ldquo;poné un temporizador de 10 minutos&rdquo;.
+              </p>
+            )}
+          </div>
         </div>
       </section>
     </div>

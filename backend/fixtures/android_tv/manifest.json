@@ -1,0 +1,16 @@
+{
+  "id": "android_tv",
+  "name": "Android TV / Google TV / TCL",
+  "version": "1.0.0",
+  "description": "Control remoto local para Smart TV Android TV / TCL con emparejamiento por PIN en pantalla y respaldo Wake-on-LAN.",
+  "category": "domotics",
+  "enabled_by_default": true,
+  "permissions": ["network.lan", "certs.local"],
+  "settings_schema": {},
+  "ui_card": {
+    "icon": "tv",
+    "accent": "#0EA5E9",
+    "section": "domotica"
+  },
+  "voice_triggers": ["tele", "televisor", "tv"]
+}

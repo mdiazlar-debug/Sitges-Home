@@ -123,6 +123,17 @@ class ModelManager:
     def get_whisper_model_path(self, size: str = "base") -> Path | None:
         return self.get_model_path(f"whisper-{size}")
 
+    def resolve_active_whisper(self, preferred_size: str = "base") -> tuple[str | None, Path | None]:
+        """Devuelve (size, path) estrictamente desde models_dir (cero descargas ocultas en ~/.cache)."""
+        preferred_path = self.get_whisper_model_path(preferred_size)
+        if preferred_path is not None:
+            return (preferred_size, preferred_path)
+        for fallback_size in ("base", "tiny", "small"):
+            path = self.get_whisper_model_path(fallback_size)
+            if path is not None:
+                return (fallback_size, path)
+        return (None, None)
+
     def _is_installed(self, spec: ModelSpec, path: Path) -> bool:
         if not path.exists():
             return False
@@ -135,16 +146,31 @@ class ModelManager:
         return False
 
     def list_models(self) -> list[dict[str, Any]]:
+        voice_cfg = config_manager.get_section("voice")
+        preferred_whisper = str(voice_cfg.get("whisper_size", "base"))
+        active_whisper_size, _ = self.resolve_active_whisper(preferred_whisper)
+        vosk_installed = self.get_vosk_model_path() is not None
+        piper_active = voice_cfg.get("tts_engine") == "piper" and self.get_model_path("piper-es") is not None
+
         result: list[dict[str, Any]] = []
         with self._lock:
             for spec in MODEL_CATALOG.values():
                 path = self.models_dir / spec.folder_name
                 installed = self._is_installed(spec, path)
                 dl = self._active_downloads.get(spec.id)
+                is_active = False
+                if spec.kind == "vosk":
+                    is_active = installed and vosk_installed
+                elif spec.kind == "whisper":
+                    is_active = installed and (spec.whisper_size == active_whisper_size)
+                elif spec.kind == "piper":
+                    is_active = installed and piper_active
+
                 result.append(
                     {
                         **asdict(spec),
                         "installed": installed,
+                        "active": is_active,
                         "path": str(path) if installed else None,
                         "downloading": dl is not None and dl.get("status") == "downloading",
                         "progress": dl.get("progress", 100 if installed else 0) if dl else (100 if installed else 0),

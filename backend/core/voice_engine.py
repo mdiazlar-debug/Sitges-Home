@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import ctypes
+import inspect
+import io
 import json
 import logging
 import math
 import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
+import wave
 from pathlib import Path
 from typing import Any, Callable
 
@@ -110,6 +116,96 @@ def rate_multiplier_to_edge_str(rate: float) -> str:
     return f"+{pct}%" if pct >= 0 else f"{pct}%"
 
 
+class WakeWindowMatcher:
+    """Ventana deslizante temporal (~1.5 s) de tokens para detectar wake words/alias
+    divididos en varios parciales o resultados de Vosk (ej. 'trim' seguido de 'se' -> 'trim se').
+    Nunca hace match con subtokens sueltos como 'se'.
+    """
+
+    def __init__(self, window_seconds: float = 1.5, max_tokens: int = 16) -> None:
+        self.window_seconds = float(window_seconds)
+        self.max_tokens = int(max_tokens)
+        self._entries: deque[tuple[float, str]] = deque(maxlen=self.max_tokens)
+        self._last_partial_tokens: list[str] = []
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._last_partial_tokens.clear()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._entries and self._entries[0][0] < cutoff:
+            self._entries.popleft()
+
+    def tokens(self, now: float | None = None) -> list[str]:
+        t = time.monotonic() if now is None else now
+        self._prune(t)
+        return [tok for _, tok in self._entries]
+
+    def feed(self, raw_text: str, is_final: bool = False, now: float | None = None) -> list[str]:
+        t = time.monotonic() if now is None else now
+        self._prune(t)
+
+        cleaned = re.sub(r"\[unk\]", " ", raw_text or "", flags=re.IGNORECASE)
+        norm = normalize_spanish(cleaned)
+        new_tokens = [tok for tok in norm.split() if tok and tok != "unk"]
+
+        if not new_tokens:
+            if is_final:
+                self._last_partial_tokens.clear()
+            return self.tokens(t)
+
+        if is_final:
+            existing = [tok for _, tok in self._entries]
+            if not (len(existing) >= len(new_tokens) and existing[-len(new_tokens) :] == new_tokens):
+                for tok in new_tokens:
+                    self._entries.append((t, tok))
+            self._last_partial_tokens.clear()
+        else:
+            if new_tokens == self._last_partial_tokens:
+                pass
+            elif (
+                self._last_partial_tokens
+                and len(new_tokens) > len(self._last_partial_tokens)
+                and new_tokens[: len(self._last_partial_tokens)] == self._last_partial_tokens
+            ):
+                for tok in new_tokens[len(self._last_partial_tokens) :]:
+                    self._entries.append((t, tok))
+                self._last_partial_tokens = list(new_tokens)
+            else:
+                for tok in new_tokens:
+                    self._entries.append((t, tok))
+                self._last_partial_tokens = list(new_tokens)
+
+        return self.tokens(t)
+
+    def match(self, phrases: list[str], now: float | None = None) -> str | None:
+        toks = self.tokens(now)
+        if not toks:
+            return None
+        joined = " ".join(toks)
+        n = len(toks)
+        for phrase in phrases:
+            norm_p = normalize_spanish(phrase)
+            if not norm_p:
+                continue
+            compact_p = norm_p.replace(" ", "")
+            # 1) Coincidencia por frase completa con límites de palabra
+            if f" {norm_p} " in f" {joined} ":
+                return phrase
+            # 2) Coincidencia compacta sin espacios sobre subsecuencia contigua de tokens
+            # (ej. ['trim', 'se'] -> 'trimse'; nunca matchea 'se' suelto)
+            for i in range(n):
+                acc = ""
+                for j in range(i, n):
+                    acc += toks[j]
+                    if acc == compact_p:
+                        return phrase
+                    if len(acc) >= len(compact_p):
+                        break
+        return None
+
+
 class VoiceEngine:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -121,7 +217,10 @@ class VoiceEngine:
         self._vosk_model = None
         self._whisper_model = None
         self._whisper_loaded_size: str | None = None
+        self._whisper_loaded_path: str | None = None
+        self._whisper_last_load_ms: int = 0
         self._tts_presets_cache: dict[str, dict[str, str]] | None = None
+        self._prompt_context_provider: Callable[[], list[str]] | None = None
 
         # Modo prueba de 3 repeticiones + escucha libre para alias fonéticos
         self._test_mode_active = False
@@ -136,6 +235,13 @@ class VoiceEngine:
         self._ptt_thread: threading.Thread | None = None
         self._capture_busy = threading.Lock()
 
+        # Cancelación inmediata de TTS entre hilos (PyAV + sounddevice)
+        self._is_speaking = False
+        self._tts_cancel_event = threading.Event()
+        self._tts_stop_reason: str = ""
+        self._tts_started_at: float = 0.0
+        self._barge_in_triggered = threading.Event()
+
         # Callbacks conectados por main.py
         self._state_callback: Callable[[str, dict[str, Any]], None] | None = None
         self._command_handler: Callable[[str], dict[str, Any]] | None = None
@@ -147,9 +253,11 @@ class VoiceEngine:
         self,
         state_callback: Callable[[str, dict[str, Any]], None],
         command_handler: Callable[[str], dict[str, Any]],
+        prompt_context_provider: Callable[[], list[str]] | None = None,
     ) -> None:
         self._state_callback = state_callback
         self._command_handler = command_handler
+        self._prompt_context_provider = prompt_context_provider
 
     def _emit_event(self, state: str, extra: dict[str, Any] | None = None) -> None:
         voice_cfg = config_manager.get_section("voice")
@@ -184,7 +292,8 @@ class VoiceEngine:
         system_cfg = config_manager.get_section("system")
         vosk_ready = model_manager.get_vosk_model_path() is not None
         whisper_size = voice_cfg.get("whisper_size", "base")
-        whisper_ready = model_manager.get_whisper_model_path(whisper_size) is not None
+        active_w_size, active_w_path = model_manager.resolve_active_whisper(whisper_size)
+        whisper_ready = active_w_path is not None
         muted = bool(system_cfg.get("mic_muted", False))
 
         effective_state = self._state
@@ -202,6 +311,10 @@ class VoiceEngine:
             "vosk_ready": vosk_ready,
             "whisper_ready": whisper_ready,
             "whisper_size": whisper_size,
+            "active_whisper_size": active_w_size,
+            "active_whisper_path": str(active_w_path) if active_w_path else None,
+            "whisper_loaded_in_ram": self._whisper_model is not None,
+            "whisper_last_load_ms": self._whisper_last_load_ms,
             "test_mode_active": self._test_mode_active,
             "test_hits": self._test_hits,
             "test_target": self._test_target,
@@ -408,16 +521,126 @@ class VoiceEngine:
             except Exception:
                 pass
 
-    def _play_mp3_windows(self, path: Path) -> None:
+    def stop_speaking(self, reason: str = "button") -> dict[str, Any]:
+        """Cancela inmediatamente cualquier reproducción TTS en curso desde cualquier hilo (<50 ms)."""
+        was_speaking = self._is_speaking
+        self._tts_stop_reason = reason
+        self._tts_cancel_event.set()
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+        elapsed_ms = round((time.monotonic() - self._tts_started_at) * 1000) if self._tts_started_at else 0
+        if was_speaking:
+            print(f"[tts] stopped_by={reason} | elapsed_ms={elapsed_ms}", flush=True)
+            self._emit_event(
+                self._state if self._state in ("error", "response", "confirm_pending") else self._passive_state(),
+                {"speaking": False, "terminal": True},
+            )
+        return {"ok": True, "stopped": True, "was_speaking": was_speaking, "reason": reason, "elapsed_ms": elapsed_ms}
+
+    def _play_audio_cancellable(self, path: Path) -> bool:
+        """Reproduce MP3 o WAV usando PyAV + sounddevice en bloques de ~40 ms, 100% cancelable entre hilos."""
+        import av
+        import numpy as np
+        import sounddevice as sd
+
+        target_sr = 24000
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=target_sr)
+        chunks: list[np.ndarray] = []
+
+        with av.open(str(path)) as container:
+            audio_stream = next((s for s in container.streams if s.type == "audio"), None)
+            if audio_stream is None:
+                return False
+            for frame in container.decode(audio_stream):
+                if self._tts_cancel_event.is_set():
+                    return False
+                for rframe in resampler.resample(frame):
+                    arr = rframe.to_ndarray()
+                    if arr.ndim == 2:
+                        arr = arr[0]
+                    chunks.append(arr.astype(np.float32, copy=False))
+
+        if not chunks or self._tts_cancel_event.is_set():
+            return False
+
+        pcm = np.concatenate(chunks)
+        block = 960  # 40 ms a 24 kHz
+        cancelled = False
+
+        stream = sd.OutputStream(samplerate=target_sr, channels=1, dtype="float32", blocksize=block)
+        stream.start()
+        try:
+            for offset in range(0, len(pcm), block):
+                if self._tts_cancel_event.is_set():
+                    cancelled = True
+                    stream.abort()
+                    break
+                segment = pcm[offset : offset + block]
+                if len(segment) < block:
+                    padded = np.zeros(block, dtype=np.float32)
+                    padded[: len(segment)] = segment
+                    segment = padded
+                stream.write(segment.reshape(-1, 1))
+        finally:
+            try:
+                if not cancelled:
+                    stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        return not cancelled
+
+    def _synthesize_piper_wav(self, text: str) -> Path | None:
+        """Sintetiza audio offline usando el modelo Piper descargado si el binario/módulo está disponible."""
+        piper_dir = model_manager.get_model_path("piper-es")
+        if piper_dir is None:
+            return None
+        onnx_files = list(piper_dir.glob("*.onnx"))
+        if not onnx_files:
+            return None
+        onnx_path = onnx_files[0]
+        wav_path = Path(tempfile.gettempdir()) / f"sitges_piper_{int(time.time() * 1000)}.wav"
+
+        # 1. Intentar binario `piper` en PATH o en .venv/Scripts
+        piper_bin = shutil.which("piper") or shutil.which("piper.exe")
+        if piper_bin:
+            proc = subprocess.run(
+                [piper_bin, "--model", str(onnx_path), "--output_file", str(wav_path)],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=20,
+                creationflags=0x08000000 if sys.platform == "win32" else 0,
+            )
+            if proc.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 100:
+                return wav_path
+
+        # 2. Intentar librería Python `piper` si está instalada
+        try:
+            from piper.voice import PiperVoice  # type: ignore
+
+            voice = PiperVoice.load(str(onnx_path))
+            with wave.open(str(wav_path), "wb") as wf:
+                voice.synthesize(text, wf)
+            if wav_path.exists() and wav_path.stat().st_size > 100:
+                return wav_path
+        except Exception as exc:
+            logger.warning("Piper ONNX presente (%s), pero falta binario/paquete 'piper-tts': %s", onnx_path.name, exc)
+
+        wav_path.unlink(missing_ok=True)
+        return None
+
+    def _play_wav_windows(self, path: Path) -> None:
         if sys.platform != "win32":
             return
-        winmm = ctypes.windll.winmm
-        alias = f"sh_tts_{int(time.time() * 1000) % 100000}"
-        winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', None, 0, None)
-        try:
-            winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
-        finally:
-            winmm.mciSendStringW(f"close {alias}", None, 0, None)
+        import winsound
+
+        winsound.PlaySound(str(path), winsound.SND_FILENAME)
 
     async def speak_async(
         self,
@@ -426,10 +649,12 @@ class VoiceEngine:
         rate_override: float | None = None,
         force_spoken: bool = False,
         emit_overlay: bool = True,
+        overlay_state: str = "speaking",
         transcript: str | None = None,
     ) -> dict[str, Any]:
         voice_cfg = config_manager.get_section("voice")
         feedback_mode = voice_cfg.get("feedback_mode", "spoken")
+        tts_engine = voice_cfg.get("tts_engine", "edge")
 
         if not force_spoken and feedback_mode == "beep_only":
             self.play_beep(760, 110)
@@ -441,22 +666,55 @@ class VoiceEngine:
         rate_val = rate_override if rate_override is not None else float(voice_cfg.get("tts_rate", 1.0))
         rate_str = rate_multiplier_to_edge_str(rate_val)
 
+        self._tts_cancel_event.clear()
+        self._tts_stop_reason = ""
+        self._tts_started_at = time.monotonic()
+        self._is_speaking = True
+        print(
+            f"[tts-start] barge_in_enabled={bool(voice_cfg.get('barge_in_enabled', False))} | "
+            f"wake_word={voice_cfg.get('wake_word', 'sitges')!r} | "
+            f"aliases={voice_cfg.get('wake_word_aliases', [])} | sample_rate=16000",
+            flush=True,
+        )
         if emit_overlay:
-            self._set_state("speaking", {"transcript": transcript, "response": text})
+            self._set_state(overlay_state, {"transcript": transcript, "response": text, "speaking": True})
 
         tmp_path = Path(tempfile.gettempdir()) / f"sitges_tts_{int(time.time() * 1000)}.mp3"
         try:
+            if tts_engine == "piper":
+                wav = await asyncio.to_thread(self._synthesize_piper_wav, text)
+                if wav is not None:
+                    try:
+                        completed = await asyncio.to_thread(self._play_audio_cancellable, wav)
+                        return {"ok": True, "engine": "piper", "voice": "es_AR-daniela-high", "completed": completed}
+                    finally:
+                        wav.unlink(missing_ok=True)
+                logger.warning("Modo Piper activo pero Piper no pudo sintetizar; intentando edge-tts.")
+
             import edge_tts
 
             communicate = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str)
             await communicate.save(str(tmp_path))
-            await asyncio.to_thread(self._play_mp3_windows, tmp_path)
-            return {"ok": True, "engine": "edge_tts", "voice": voice_name, "rate": rate_str}
+            if self._tts_cancel_event.is_set():
+                return {"ok": True, "engine": "edge_tts", "completed": False, "cancelled": True}
+            completed = await asyncio.to_thread(self._play_audio_cancellable, tmp_path)
+            return {"ok": True, "engine": "edge_tts", "voice": voice_name, "rate": rate_str, "completed": completed}
         except Exception as exc:
-            logger.warning("Fallo edge-tts (%s), reproduciendo beep de respaldo.", exc)
+            logger.warning("Fallo edge-tts (%s); intentando respaldo offline Piper.", exc)
+            wav = await asyncio.to_thread(self._synthesize_piper_wav, text)
+            if wav is not None:
+                try:
+                    completed = await asyncio.to_thread(self._play_audio_cancellable, wav)
+                    return {"ok": True, "engine": "piper_fallback", "voice": "es_AR-daniela-high", "completed": completed}
+                finally:
+                    wav.unlink(missing_ok=True)
+            warn_msg = "edge-tts falló (sin conexión) y Piper offline no está listo; reproduciendo beep."
+            logger.warning(warn_msg)
+            print(f"[tts] {warn_msg}", flush=True)
             self.play_beep(620, 140)
-            return {"ok": False, "engine": "fallback_beep", "error": str(exc)}
+            return {"ok": False, "engine": "fallback_beep", "error": warn_msg}
         finally:
+            self._is_speaking = False
             tmp_path.unlink(missing_ok=True)
             if emit_overlay and self._state == "speaking":
                 self._set_state(self._passive_state(), emit=False)
@@ -488,6 +746,7 @@ class VoiceEngine:
             self._thread.start()
 
         config_manager.update_section("voice", {"enabled": True})
+        self.preload_whisper_async()
         return {"ok": True, "state": "listening"}
 
     def stop_listening(self) -> dict[str, Any]:
@@ -531,52 +790,173 @@ class VoiceEngine:
         self._emit_event(self._passive_state(), {"wake_test": payload})
         return payload
 
+    def preload_whisper_async(self) -> None:
+        """Precarga el modelo Whisper activo en RAM en segundo plano para evitar 10+ s en la primera orden."""
+
+        def _worker() -> None:
+            try:
+                self._get_whisper_model()
+            except Exception as exc:
+                logger.info("Precarga Whisper omitida: %s", exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _get_whisper_model(self):
         voice_cfg = config_manager.get_section("voice")
-        size = voice_cfg.get("whisper_size", "base")
+        preferred_size = str(voice_cfg.get("whisper_size", "base"))
+        active_size, local_path = model_manager.resolve_active_whisper(preferred_size)
+        if active_size is None or local_path is None:
+            raise RuntimeError(
+                "No hay ningún modelo Whisper instalado en la carpeta de modelos. "
+                "Descargá uno en Voz e IAs → Modelos locales."
+            )
+
         with self._lock:
-            if self._whisper_model is not None and self._whisper_loaded_size == size:
-                return self._whisper_model
+            if (
+                self._whisper_model is not None
+                and self._whisper_loaded_size == active_size
+                and self._whisper_loaded_path == str(local_path)
+            ):
+                return (self._whisper_model, 0, active_size, str(local_path))
+
             from faster_whisper import WhisperModel
 
-            local_path = model_manager.get_whisper_model_path(size)
-            model_ref = str(local_path) if local_path is not None else size
+            t0 = time.monotonic()
             cpu_threads = min(8, max(2, os.cpu_count() or 4))
+            # Cargar SIEMPRE desde la ruta local explícita (local_files_only=True, cero descargas ocultas)
             self._whisper_model = WhisperModel(
-                model_ref,
+                str(local_path),
                 device="cpu",
                 compute_type="int8",
                 cpu_threads=cpu_threads,
                 num_workers=1,
+                local_files_only=True,
             )
-            self._whisper_loaded_size = size
+            load_ms = round((time.monotonic() - t0) * 1000)
+            self._whisper_loaded_size = active_size
+            self._whisper_loaded_path = str(local_path)
+            self._whisper_last_load_ms = load_ms
             print(
-                f"[whisper] Modelo cargado en caché: size={size}, compute_type=int8, cpu_threads={cpu_threads}",
+                f"[whisper] Precargado en RAM: size={active_size}, load_ms={load_ms}, "
+                f"compute_type=int8, cpu_threads={cpu_threads}, path={local_path}",
                 flush=True,
             )
-            return self._whisper_model
+            return (self._whisper_model, load_ms, active_size, str(local_path))
 
-    def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[str, int]:
+    def _build_dynamic_stt_prompt(self) -> tuple[str, str]:
+        base_verbs = (
+            "abrí, abre, poné, pon, bajá, baja, subí, sube, pausá, pausa, "
+            "prendé, prende, apagá, apaga, activá, activa, silenciá, temporizador, volumen"
+        )
+        dynamic_terms: list[str] = []
+        if self._prompt_context_provider is not None:
+            try:
+                dynamic_terms = self._prompt_context_provider()
+            except Exception:
+                dynamic_terms = []
+        # Fallback mínimo desde launcher si aún no se registró proveedor
+        if not dynamic_terms:
+            try:
+                from backend.fixtures.launcher.fixture import _load_apps
+
+                for app in _load_apps():
+                    dynamic_terms.append(app["name"])
+                    dynamic_terms.extend(app.get("aliases", []))
+            except Exception:
+                pass
+        unique_terms = list(dict.fromkeys(t.strip() for t in dynamic_terms if t and t.strip()))[:40]
+        hotwords = ", ".join(unique_terms)
+        prompt = f"Comandos de voz en español rioplatense: {base_verbs}."
+        if hotwords:
+            prompt += f" Nombres y dispositivos: {hotwords}."
+        return (prompt, hotwords)
+
+    def _try_groq_cloud_stt(self, pcm_bytes: bytes) -> tuple[str, int] | None:
+        voice_cfg = config_manager.get_section("voice")
+        if not voice_cfg.get("stt_cloud_groq_enabled", False):
+            return None
+        groq_key = config_manager.get_secret("ai_api_key_groq")
+        if not groq_key:
+            return None
+        try:
+            import httpx
+
+            started = time.monotonic()
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm_bytes)
+            wav_buf.seek(0)
+            prompt, _ = self._build_dynamic_stt_prompt()
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.post(
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {groq_key}"},
+                    data={"model": "whisper-large-v3-turbo", "language": "es", "prompt": prompt},
+                    files={"file": ("command.wav", wav_buf.getvalue(), "audio/wav")},
+                )
+                resp.raise_for_status()
+                text = str(resp.json().get("text", "")).strip()
+            return (text, round((time.monotonic() - started) * 1000))
+        except Exception as exc:
+            logger.warning("Groq Whisper falló, usando faster-whisper local: %s", exc)
+            return None
+
+    def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[str, dict[str, Any]]:
         if not pcm_bytes:
-            return ("", 0)
+            return ("", {"model_load_ms": 0, "transcribe_ms": 0, "active_model_path": None, "cpu_threads": 0})
+
+        cloud = self._try_groq_cloud_stt(pcm_bytes)
+        if cloud is not None:
+            return (
+                cloud[0],
+                {
+                    "model_load_ms": 0,
+                    "transcribe_ms": cloud[1],
+                    "model_size": "groq-whisper-large-v3-turbo",
+                    "active_model_path": "cloud:groq",
+                    "cpu_threads": 0,
+                },
+            )
+
         import numpy as np
 
-        started = time.monotonic()
         audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        model = self._get_whisper_model()
-        segments, _ = model.transcribe(
-            audio,
-            language="es",
-            beam_size=1,
-            best_of=1,
-            without_timestamps=True,
-            condition_on_previous_text=False,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
-        )
+        model, load_ms, active_size, active_path = self._get_whisper_model()
+        prompt, hotwords = self._build_dynamic_stt_prompt()
+
+        started = time.monotonic()
+        kwargs: dict[str, Any] = {
+            "language": "es",
+            "beam_size": 1,
+            "best_of": 1,
+            "without_timestamps": True,
+            "condition_on_previous_text": False,
+            "vad_filter": False,  # Nuestro VAD calibrado ya recorta silencios; evita comer consonantes iniciales
+            "initial_prompt": prompt,
+        }
+        try:
+            sig = inspect.signature(model.transcribe)
+            if "hotwords" in sig.parameters and hotwords:
+                kwargs["hotwords"] = hotwords
+        except Exception:
+            pass
+
+        segments, _ = model.transcribe(audio, **kwargs)
         text = " ".join(seg.text.strip() for seg in segments).strip()
         elapsed_ms = round((time.monotonic() - started) * 1000)
-        return (text, elapsed_ms)
+        return (
+            text,
+            {
+                "model_load_ms": load_ms,
+                "transcribe_ms": elapsed_ms,
+                "model_size": active_size,
+                "active_model_path": active_path,
+                "cpu_threads": min(8, max(2, os.cpu_count() or 4)),
+            },
+        )
 
     def _record_command_unified(
         self,
@@ -586,7 +966,7 @@ class VoiceEngine:
         max_recording_s: float = 10.0,
         no_speech_timeout_s: float = 5.0,
     ) -> tuple[bytes, dict[str, Any]]:
-        """Captura unificada (wake word y pulsar-para-hablar) con calibración de ruido ambiente (~300 ms) y corte automático por silencio."""
+        """Captura unificada (wake word y pulsar-para-hablar) con calibración sensible (~300 ms), pre-roll de ~240 ms y corte automático por silencio."""
         vad = None
         try:
             import webrtcvad
@@ -595,16 +975,20 @@ class VoiceEngine:
         except Exception:
             vad = None
 
+        voice_cfg = config_manager.get_section("voice")
+        sensitivity_floor = float(voice_cfg.get("mic_sensitivity_floor", 45.0))
+
         frame_ms = 30
         frame_bytes = 960  # 30 ms a 16 kHz 16-bit mono
-        calib_frames_target = 10  # ~300 ms de piso de ruido ambiente
+        calib_frames_target = 8  # ~240 ms de calibración de piso de ruido
         max_silent_frames = max(15, int((silence_duration_s * 1000) / frame_ms))
 
+        pre_roll: deque[bytes] = deque(maxlen=8)  # ~240 ms de pre-roll para no perder la primera sílaba
         collected = bytearray()
         buffer = bytearray()
         calib_rms_values: list[float] = []
-        noise_floor_rms = 250.0
-        rms_threshold = 450.0
+        noise_floor_rms = 10.0
+        rms_threshold = max(25.0, sensitivity_floor)
 
         started_at = time.monotonic()
         speech_started = False
@@ -636,32 +1020,43 @@ class VoiceEngine:
                 samples = memoryview(frame).cast("h")
                 rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
 
-                # Fase 1: calibración rápida del piso de ruido (~300 ms)
                 if len(calib_rms_values) < calib_frames_target:
                     calib_rms_values.append(rms)
+                    pre_roll.append(frame)
                     if len(calib_rms_values) == calib_frames_target:
                         noise_floor_rms = sum(calib_rms_values) / len(calib_rms_values)
-                        rms_threshold = max(350.0, noise_floor_rms * 2.2)
-                    collected.extend(frame)
+                        rms_threshold = max(sensitivity_floor, noise_floor_rms * 5.0)
                     continue
-
-                collected.extend(frame)
 
                 vad_speech = bool(vad.is_speech(frame, 16000)) if vad is not None else True
                 rms_speech = rms >= rms_threshold
                 is_speech = (vad_speech and rms_speech) if vad is not None else rms_speech
 
-                if is_speech:
-                    speech_started = True
-                    silent_frames = 0
-                elif speech_started:
-                    silent_frames += 1
-                    if silent_frames >= max_silent_frames:
-                        stop_reason = "silence"
-                        break
+                if not speech_started:
+                    pre_roll.append(frame)
+                    if is_speech:
+                        speech_started = True
+                        silent_frames = 0
+                        # Incluir ~240 ms de pre-roll antes de la primera sílaba detectada
+                        for pr in pre_roll:
+                            collected.extend(pr)
+                        pre_roll.clear()
+                else:
+                    collected.extend(frame)
+                    if is_speech:
+                        silent_frames = 0
+                    else:
+                        silent_frames += 1
+                        if silent_frames >= max_silent_frames:
+                            stop_reason = "silence"
+                            break
 
             if stop_reason == "silence":
                 break
+
+        # Agregar ~210 ms de padding silencioso al final para no cortar consonantes finales
+        if collected:
+            collected.extend(b"\x00" * (frame_bytes * 7))
 
         metrics = {
             "record_s": round(time.monotonic() - started_at, 2),
@@ -696,6 +1091,7 @@ class VoiceEngine:
             rec = KaldiRecognizer(vosk_model, 16000, json.dumps(current_phrases + ["[unk]"]))
             # Reconocedor en modo libre (sin grammar) para capturar literalmente qué escucha Vosk durante "Probar 3 veces"
             free_rec = KaldiRecognizer(vosk_model, 16000)
+            listen_matcher = WakeWindowMatcher(window_seconds=1.5)
 
             self._set_state("listening")
 
@@ -714,12 +1110,14 @@ class VoiceEngine:
                     if latest_phrases != current_phrases:
                         current_phrases = latest_phrases
                         rec = KaldiRecognizer(vosk_model, 16000, json.dumps(current_phrases + ["[unk]"]))
+                        listen_matcher.clear()
                         print(f"[vosk] Grammar actualizada en caliente: {current_phrases}", flush=True)
 
                     if self._ptt_active or config_manager.get_section("system").get("mic_muted"):
                         time.sleep(0.1)
                         while not audio_q.empty():
                             audio_q.get_nowait()
+                        listen_matcher.clear()
                         continue
 
                     try:
@@ -758,24 +1156,23 @@ class VoiceEngine:
 
                     detected_phrase: str | None = None
                     if rec.AcceptWaveform(data):
-                        res_text = normalize_spanish(json.loads(rec.Result()).get("text", ""))
+                        raw_res = json.loads(rec.Result()).get("text", "")
+                        res_text = normalize_spanish(re.sub(r"\[unk\]", " ", raw_res, flags=re.IGNORECASE))
                         if debug_log and res_text:
                             print(f"[vosk-grammar] Result: '{res_text}' (objetivo={current_phrases})", flush=True)
-                        for p in current_phrases:
-                            if p and p in res_text:
-                                detected_phrase = p
-                                break
+                        listen_matcher.feed(raw_res, is_final=True)
+                        detected_phrase = listen_matcher.match(current_phrases)
                     else:
-                        partial = normalize_spanish(json.loads(rec.PartialResult()).get("partial", ""))
+                        raw_partial = json.loads(rec.PartialResult()).get("partial", "")
+                        partial = normalize_spanish(re.sub(r"\[unk\]", " ", raw_partial, flags=re.IGNORECASE))
                         if debug_log and partial:
                             print(f"[vosk-grammar] Partial: '{partial}' (objetivo={current_phrases})", flush=True)
-                        for p in current_phrases:
-                            if p and p in partial:
-                                detected_phrase = p
-                                break
+                        listen_matcher.feed(raw_partial, is_final=False)
+                        detected_phrase = listen_matcher.match(current_phrases)
 
                     if detected_phrase and (time.monotonic() - last_wake_time) > 1.8:
                         last_wake_time = time.monotonic()
+                        listen_matcher.clear()
                         rec.Reset()
                         free_rec.Reset()
 
@@ -801,14 +1198,129 @@ class VoiceEngine:
                             )
                             continue
 
+                        # Si barge-in está habilitado y se detecta wake word mientras habla, interrumpir TTS
+                        if self._is_speaking:
+                            if (
+                                latest_cfg.get("barge_in_enabled", False)
+                                and (time.monotonic() - self._tts_started_at) > 0.4
+                            ):
+                                self.stop_speaking("wake_word")
+                                self._barge_in_triggered.set()
+                            continue
+
                         self._capture_and_process_command(audio_q, source="wake")
+                        # Drenar cualquier audio residual dicho durante el TTS para evitar activaciones fantasma
+                        while not audio_q.empty():
+                            try:
+                                audio_q.get_nowait()
+                            except queue.Empty:
+                                break
                         rec.Reset()
+                        listen_matcher.clear()
                         self._set_state("listening", emit=False)
         except Exception as exc:
             logger.exception("Error en el motor de voz")
             self._set_state("error", {"response": f"Error en el motor de voz: {exc}", "terminal": True})
         finally:
             self._running = False
+
+    def _monitor_barge_in(
+        self,
+        audio_q: "queue.Queue[bytes]",
+        tts_thread: threading.Thread,
+        voice_cfg: dict[str, Any],
+        recognizer: Any | None = None,
+        cooldown_s: float = 0.45,
+        post_cut_pause_s: float = 0.14,
+    ) -> bool:
+        """Monitoriza Vosk con ventana deslizante (~1.5 s) en paralelo mientras reproduce TTS.
+        Devuelve True si detectó wake word / alias e interrumpió la locución.
+        """
+
+        def _drain_queue() -> None:
+            while not audio_q.empty():
+                try:
+                    audio_q.get_nowait()
+                except queue.Empty:
+                    break
+
+        if not voice_cfg.get("barge_in_enabled", False):
+            tts_thread.join(timeout=30.0)
+            _drain_queue()
+            return False
+
+        phrases = self._build_grammar_phrases(voice_cfg)
+        bi_rec = recognizer
+        if bi_rec is None:
+            vosk_model = self._ensure_vosk_model()
+            if vosk_model is None:
+                tts_thread.join(timeout=30.0)
+                _drain_queue()
+                return False
+            from vosk import KaldiRecognizer
+
+            bi_rec = KaldiRecognizer(vosk_model, 16000, json.dumps(phrases + ["[unk]"]))
+
+        matcher = WakeWindowMatcher(window_seconds=1.5)
+        cooldown_cleared = False
+        barge_in_hit = False
+
+        while tts_thread.is_alive() and not self._stop_event.is_set():
+            try:
+                chunk = audio_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            # Esperar a que el TTS esté efectivamente hablando y respetar cooldown (~450 ms) contra eco inicial
+            if not self._is_speaking or (time.monotonic() - self._tts_started_at) < cooldown_s:
+                continue
+            if not cooldown_cleared:
+                cooldown_cleared = True
+                bi_rec.Reset()
+                matcher.clear()
+
+            if bi_rec.AcceptWaveform(chunk):
+                raw_txt = json.loads(bi_rec.Result()).get("text", "")
+                txt = normalize_spanish(re.sub(r"\[unk\]", " ", raw_txt, flags=re.IGNORECASE))
+                if txt:
+                    print(
+                        f"[barge-in-vosk] Result={txt!r} (objetivo={phrases}, speaking={self._is_speaking})",
+                        flush=True,
+                    )
+                matcher.feed(raw_txt, is_final=True)
+            else:
+                raw_txt = json.loads(bi_rec.PartialResult()).get("partial", "")
+                txt = normalize_spanish(re.sub(r"\[unk\]", " ", raw_txt, flags=re.IGNORECASE))
+                if txt:
+                    print(
+                        f"[barge-in-vosk] Partial={txt!r} (objetivo={phrases}, speaking={self._is_speaking})",
+                        flush=True,
+                    )
+                matcher.feed(raw_txt, is_final=False)
+
+            matched_phrase = matcher.match(phrases)
+            if matched_phrase and self._is_speaking:
+                window_snapshot = matcher.tokens()
+                print(
+                    f"[barge-in] matched={matched_phrase!r} (window={window_snapshot})",
+                    flush=True,
+                )
+                self.stop_speaking("wake_word")
+                self._barge_in_triggered.set()
+                matcher.clear()
+                bi_rec.Reset()
+                barge_in_hit = True
+                break
+
+        tts_thread.join(timeout=1.5 if barge_in_hit else 30.0)
+        matcher.clear()
+        bi_rec.Reset()
+        _drain_queue()
+        if barge_in_hit and post_cut_pause_s > 0:
+            # Pausa breve (~140 ms) para evitar que la cola del parlante entre en la nueva grabación
+            time.sleep(post_cut_pause_s)
+            _drain_queue()
+        return barge_in_hit
 
     def _capture_and_process_command(
         self,
@@ -908,16 +1420,7 @@ class VoiceEngine:
                 return {"ok": True, "transcript": "", "stop_reason": rec_metrics["stop_reason"]}
 
             self._set_state("transcribing", {"source": source})
-            transcript, transcribe_ms = self.transcribe_pcm16(pcm)
-
-            print(
-                f"[voice-perf] source={source} | record_s={rec_metrics['record_s']} | "
-                f"transcribe_ms={transcribe_ms} | model_size={voice_cfg.get('whisper_size', 'base')} | "
-                f"compute_type=int8 | volume_restored_before_tts={volume_restored_before_tts} | "
-                f"silence_ms={rec_metrics['silence_ms']} | noise_rms={rec_metrics['noise_rms']} | "
-                f"threshold={rec_metrics['threshold']} | transcript={transcript!r}",
-                flush=True,
-            )
+            transcript, stt_metrics = self.transcribe_pcm16(pcm)
 
             if not transcript:
                 self._set_state(self._passive_state())
@@ -925,42 +1428,117 @@ class VoiceEngine:
 
             self._set_state("thinking", {"transcript": transcript})
             result = self._command_handler(transcript) if self._command_handler else {}
+
+            print(
+                f"[voice-perf] source={source} | active_model_path={stt_metrics.get('active_model_path')} | "
+                f"model_load_ms={stt_metrics.get('model_load_ms')} | transcribe_ms={stt_metrics.get('transcribe_ms')} | "
+                f"cpu_threads={stt_metrics.get('cpu_threads')} | record_s={rec_metrics['record_s']} | "
+                f"noise_rms={rec_metrics['noise_rms']} | threshold={rec_metrics['threshold']} | "
+                f"volume_restored_before_tts={volume_restored_before_tts} | "
+                f"raw_text={transcript!r} | clean_text={result.get('clean_text', '')!r} | "
+                f"best_match={result.get('best_match')} | match_score={result.get('match_score')}",
+                flush=True,
+            )
             spoken = result.get("spoken_response") or result.get("response") or ""
 
+            def _drain_queue() -> None:
+                while not audio_q.empty():
+                    try:
+                        audio_q.get_nowait()
+                    except queue.Empty:
+                        break
+
+            def _run_tts_with_barge_in(text_to_speak: str, ov_state: str, _display_text: str) -> bool:
+                """Reproduce TTS y monitoriza Vosk en tiempo real con ventana deslizante. Devuelve True si hubo barge-in."""
+                if not text_to_speak:
+                    return False
+                self._barge_in_triggered.clear()
+                # Drenar audio acumulado durante Whisper/router ANTES de empezar a hablar
+                _drain_queue()
+
+                tts_thread = threading.Thread(
+                    target=lambda: asyncio.run(
+                        self.speak_async(
+                            text_to_speak,
+                            emit_overlay=True,
+                            overlay_state=ov_state,
+                            transcript=transcript,
+                        )
+                    ),
+                    daemon=True,
+                )
+                tts_thread.start()
+                return self._monitor_barge_in(audio_q, tts_thread, voice_cfg)
+
+            interrupted_by_wake = False
             if result.get("requires_confirmation"):
                 self._set_state(
                     "confirm_pending",
                     {
                         "transcript": transcript,
                         "response": spoken,
+                        "speaking": bool(spoken),
                         "requires_confirmation": True,
                         "confirmation_action": result.get("confirmation_action"),
                     },
                 )
                 if spoken:
-                    asyncio.run(self.speak_async(spoken, emit_overlay=False))
+                    interrupted_by_wake = _run_tts_with_barge_in(spoken, "confirm_pending", spoken)
+                    if not interrupted_by_wake:
+                        self._set_state(
+                            "confirm_pending",
+                            {
+                                "transcript": transcript,
+                                "response": spoken,
+                                "speaking": False,
+                                "requires_confirmation": True,
+                                "confirmation_action": result.get("confirmation_action"),
+                            },
+                        )
             elif not result.get("ok"):
+                err_text = result.get("response") or spoken or "No se pudo completar la orden."
                 self._set_state(
                     "error",
                     {
                         "transcript": transcript,
-                        "response": spoken or "No se pudo completar la orden.",
-                        "terminal": True,
+                        "response": err_text,
+                        "speaking": bool(spoken),
+                        "terminal": not bool(spoken),
                     },
                 )
                 if spoken:
-                    asyncio.run(self.speak_async(spoken, emit_overlay=False))
+                    interrupted_by_wake = _run_tts_with_barge_in(spoken, "error", err_text)
+                if not interrupted_by_wake and not self._tts_cancel_event.is_set():
+                    self._set_state(
+                        "error",
+                        {
+                            "transcript": transcript,
+                            "response": err_text,
+                            "speaking": False,
+                            "terminal": True,
+                        },
+                    )
             else:
                 if spoken:
-                    asyncio.run(self.speak_async(spoken, emit_overlay=True, transcript=transcript))
-                self._set_state(
-                    "response",
-                    {
-                        "transcript": transcript,
-                        "response": spoken or "Listo.",
-                        "terminal": True,
-                    },
-                )
+                    interrupted_by_wake = _run_tts_with_barge_in(spoken, "speaking", spoken)
+                if not interrupted_by_wake and not self._tts_cancel_event.is_set():
+                    self._set_state(
+                        "response",
+                        {
+                            "transcript": transcript,
+                            "response": spoken or "Listo.",
+                            "speaking": False,
+                            "terminal": True,
+                        },
+                    )
+
+            # Si el usuario interrumpió con wake word, pasar de inmediato a escuchar la nueva orden
+            if interrupted_by_wake:
+                self._capture_busy.release()
+                try:
+                    return self._capture_and_process_command(audio_q, source="wake_barge_in")
+                finally:
+                    self._capture_busy.acquire()
 
             return {"ok": True, "transcript": transcript, "result": result}
         except Exception as exc:
@@ -981,6 +1559,9 @@ class VoiceEngine:
 
     # --- Push-to-talk desde UI PC (usa el mismo pipeline unificado con corte automático + paro manual) ---
     def push_to_talk_start(self) -> dict[str, Any]:
+        # Si el asistente está hablando, interrumpir inmediatamente para escuchar la nueva orden
+        if self._is_speaking or self._state == "speaking":
+            self.stop_speaking("hablar")
         if self._ptt_active:
             return {"ok": True, "recording": True}
 

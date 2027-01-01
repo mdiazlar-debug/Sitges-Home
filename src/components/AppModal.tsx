@@ -1,5 +1,19 @@
-import { useState } from "react";
-import { ChevronDown, X } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  ChevronDown,
+  Clapperboard,
+  Gamepad2,
+  Globe,
+  ImagePlus,
+  Music,
+  PlayCircle,
+  RotateCcw,
+  Terminal,
+  Tv,
+  Upload,
+  X,
+} from "lucide-react";
+import { api } from "../services/api";
 import type { AppLaunchMode, LauncherApp, LauncherAppPayload, TargetDisplay } from "../types/api";
 
 interface AppModalProps {
@@ -18,7 +32,17 @@ const ICON_OPTIONS = [
   { value: "terminal", label: "Programa local" },
 ];
 
-const ACCENT_OPTIONS = ["#0EA5E9", "#10B981", "#8B5CF6", "#F59E0B", "#EC4899", "#38BDF8"];
+const ICON_COMPONENTS: Record<string, typeof Tv> = {
+  clapperboard: Clapperboard,
+  "play-circle": PlayCircle,
+  tv: Tv,
+  music: Music,
+  globe: Globe,
+  "gamepad-2": Gamepad2,
+  terminal: Terminal,
+};
+
+const ACCENT_OPTIONS = ["#0EA5E9", "#10B981", "#8B5CF6", "#F59E0B", "#EC4899", "#EF4444"];
 
 const SELECT_CLASS =
   "w-full appearance-none rounded-xl border border-border bg-canvas py-2.5 pl-3.5 pr-10 text-sm text-text-primary outline-none transition hover:border-slate-600 focus:border-accent disabled:opacity-50";
@@ -35,9 +59,52 @@ export function AppModal({ initial, onClose, onSave }: AppModalProps) {
     initial?.target_display ?? "tv"
   );
   const [icon, setIcon] = useState(initial?.icon ?? "tv");
+  const [customIcon, setCustomIcon] = useState<string | null>(initial?.custom_icon ?? null);
+  const [iconBusy, setIconBusy] = useState(false);
+  const [iconFeedback, setIconFeedback] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [accent, setAccent] = useState(initial?.accent ?? "#0EA5E9");
+  const [aliases, setAliases] = useState<string[]>(initial?.aliases ?? []);
+  const [aliasDraft, setAliasDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const PreviewIcon = ICON_COMPONENTS[icon] || Tv;
+
+  const handleFetchFavicon = async () => {
+    const cleanUrl = target.trim();
+    if (!cleanUrl) {
+      setIconFeedback("Primero ingresá la URL del sitio.");
+      return;
+    }
+    setIconBusy(true);
+    setIconFeedback(null);
+    try {
+      const res = await api.fetchAppIcon(cleanUrl);
+      setCustomIcon(res.filename);
+      setIconFeedback("Ícono descargado del sitio.");
+    } catch (err) {
+      setIconFeedback(err instanceof Error ? err.message : "No se pudo traer el ícono.");
+    } finally {
+      setIconBusy(false);
+    }
+  };
+
+  const handleUploadFile = async (file: File | null) => {
+    if (!file) return;
+    setIconBusy(true);
+    setIconFeedback(null);
+    try {
+      const res = await api.uploadAppIcon(file);
+      setCustomIcon(res.filename);
+      setIconFeedback("Imagen personalizada guardada.");
+    } catch (err) {
+      setIconFeedback(err instanceof Error ? err.message : "No se pudo subir la imagen.");
+    } finally {
+      setIconBusy(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,7 +124,9 @@ export function AppModal({ initial, onClose, onSave }: AppModalProps) {
         fullscreen,
         target_display: targetDisplay,
         icon,
+        custom_icon: customIcon,
         accent,
+        aliases,
       });
       onClose();
     } catch (err) {
@@ -208,6 +277,116 @@ export function AppModal({ initial, onClose, onSave }: AppModalProps) {
                   />
                 ))}
               </div>
+            </div>
+          </div>
+
+          {/* Vista previa + Favicon / Imagen personalizada */}
+          <div className="rounded-xl border border-border bg-canvas/60 p-3.5">
+            <div className="flex flex-wrap items-center gap-3.5">
+              <div
+                className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/10"
+                style={{
+                  backgroundColor: `${accent || "#0EA5E9"}22`,
+                  color: accent || "#0EA5E9",
+                }}
+              >
+                {customIcon ? (
+                  <img
+                    src={api.getAppIconUrl(customIcon)}
+                    alt={name || "Vista previa"}
+                    className="h-8 w-8 object-contain"
+                    onError={() => setCustomIcon(null)}
+                  />
+                ) : (
+                  <PreviewIcon className="h-6 w-6" />
+                )}
+              </div>
+
+              <div className="flex flex-1 flex-wrap items-center gap-2">
+                {mode !== "exec" && (
+                  <button
+                    type="button"
+                    disabled={iconBusy || !target.trim()}
+                    onClick={handleFetchFavicon}
+                    className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-accent transition hover:border-accent disabled:opacity-45"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    <span>{iconBusy ? "Cargando..." : "Traer ícono del sitio"}</span>
+                  </button>
+                )}
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".png,.jpg,.jpeg,.webp,.ico,image/png,image/jpeg,image/webp,image/x-icon"
+                  className="hidden"
+                  onChange={(e) => handleUploadFile(e.target.files?.[0] ?? null)}
+                />
+                <button
+                  type="button"
+                  disabled={iconBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary transition hover:border-accent hover:text-text-primary disabled:opacity-45"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Subir imagen propia</span>
+                </button>
+
+                {customIcon && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomIcon(null);
+                      setIconFeedback("Usando ícono clásico.");
+                    }}
+                    className="flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-muted hover:text-text-primary"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Usar ícono clásico</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {iconFeedback && (
+              <p className="mt-2 text-[11px] text-text-muted">{iconFeedback}</p>
+            )}
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-text-secondary">
+              Alias de voz (opcional, para mejorar reconocimiento)
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-canvas/70 p-2.5">
+              {aliases.map((al) => (
+                <span
+                  key={al}
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2 py-0.5 text-xs text-text-primary"
+                >
+                  {al}
+                  <button
+                    type="button"
+                    onClick={() => setAliases((prev) => prev.filter((x) => x !== al))}
+                    className="text-text-muted hover:text-rose-400"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+              <input
+                type="text"
+                value={aliasDraft}
+                onChange={(e) => setAliasDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && aliasDraft.trim()) {
+                    e.preventDefault();
+                    const v = aliasDraft.trim().toLowerCase();
+                    if (!aliases.includes(v)) setAliases((prev) => [...prev, v]);
+                    setAliasDraft("");
+                  }
+                }}
+                placeholder='Ej. "vid box" + Enter'
+                className="min-w-[140px] flex-1 bg-transparent px-1.5 py-0.5 text-xs text-text-primary outline-none"
+              />
             </div>
           </div>
 
