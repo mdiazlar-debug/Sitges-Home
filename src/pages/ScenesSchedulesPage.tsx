@@ -17,6 +17,7 @@ import {
   type DomoticsDeviceOption,
   type TvDeviceOption,
 } from "../components/SceneEditorModal";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import { api } from "../services/api";
 import type {
   LauncherApp,
@@ -81,6 +82,7 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
   const [schedTime, setSchedTime] = useState("20:00");
   const [schedOffset, setSchedOffset] = useState("0");
   const [schedSceneId, setSchedSceneId] = useState("");
+  const [schedRetryOffline, setSchedRetryOffline] = useState(true);
 
   // Form nuevo temporizador
   const [timerMinutes, setTimerMinutes] = useState("10");
@@ -287,8 +289,7 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-5 py-4">
             <div className="text-xs text-text-secondary">
-              <strong className="text-text-primary">Habilitada / Deshabilitada</strong> controla si la escena responde por voz o horarios.{" "}
-              <strong className="text-text-primary">Ejecutar</strong> siempre te permite probarla al instante.
+              <strong className="text-text-primary">Habilitada / Deshabilitada</strong> controla si la escena puede ejecutarse (manualmente con <strong>Ejecutar</strong>, por voz, horarios o remoto móvil).
             </div>
             <button
               type="button"
@@ -373,13 +374,18 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      title="Prueba manual inmediata"
+                      disabled={!sc.enabled}
+                      title={!sc.enabled ? "Habilitá la escena para ejecutarla" : "Ejecutar escena ahora"}
                       onClick={async () => {
-                        const r = await api.runScene(sc.id);
-                        onNotice(r.ok ? `Escena "${sc.name}" ejecutada.` : r.error || "Error ejecutando escena.");
-                        await onRefreshGlobal();
+                        try {
+                          const r = await api.runScene(sc.id);
+                          onNotice(r.ok ? `Escena "${sc.name}" ejecutada.` : r.error || "Error ejecutando escena.");
+                          await onRefreshGlobal();
+                        } catch (err) {
+                          onNotice(err instanceof Error ? err.message : "La escena está deshabilitada.");
+                        }
                       }}
-                      className="flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
+                      className="flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Play className="h-3.5 w-3.5" />
                       <span>Ejecutar</span>
@@ -470,7 +476,19 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
                 ))}
               </select>
             </div>
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div
+                onClick={() => setSchedRetryOffline((prev) => !prev)}
+                className="flex cursor-pointer items-center gap-2.5 text-xs text-text-secondary"
+              >
+                <ToggleSwitch
+                  checked={schedRetryOffline}
+                  onChange={setSchedRetryOffline}
+                  size="sm"
+                  ariaLabel="Reintentar si falta luz o equipo offline"
+                />
+                <span>Reintentar si falta luz / equipo offline (ventana de 120 min)</span>
+              </div>
               <button
                 type="button"
                 onClick={async () => {
@@ -486,6 +504,8 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
                     action_type: "scene",
                     action_payload: { scene_id: schedSceneId },
                     enabled: true,
+                    retry_on_offline: schedRetryOffline,
+                    retry_window_minutes: 120,
                   });
                   setSchedName("");
                   await loadAll();
@@ -508,10 +528,26 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
                     {sh.trigger_type === "fixed"
                       ? `Todos los días a las ${sh.time_hhmm}`
                       : `${sh.trigger_type === "sunrise" ? "Amanecer" : "Atardecer"} (${sh.offset_minutes >= 0 ? "+" : ""}${sh.offset_minutes} min)`}
+                    {sh.retry_on_offline ? ` · Reintento offline (${sh.retry_window_minutes ?? 120} min)` : ""}
                     {sh.last_run_at ? ` · Última ejecución: ${sh.last_run_at}` : ""}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    title="Reintentar si falta luz / equipo offline (ventana 120 min)"
+                    onClick={async () => {
+                      await api.updateSchedule(sh.id, { retry_on_offline: !sh.retry_on_offline });
+                      await loadAll();
+                    }}
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium ${
+                      sh.retry_on_offline
+                        ? "bg-accent/15 text-accent ring-1 ring-accent/30"
+                        : "bg-canvas text-text-muted"
+                    }`}
+                  >
+                    {sh.retry_on_offline ? "Reintento ON" : "Reintento OFF"}
+                  </button>
                   <button
                     type="button"
                     onClick={async () => {

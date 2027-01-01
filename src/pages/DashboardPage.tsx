@@ -1,9 +1,18 @@
 import { useEffect, useState } from "react";
 import {
+  Cable,
   CalendarClock,
   Clapperboard,
+  Cloud,
+  CloudDrizzle,
+  CloudFog,
+  CloudLightning,
+  CloudMoon,
+  CloudRain,
   CloudSun,
   Coffee,
+  Cpu,
+  Droplets,
   ExternalLink,
   Gamepad2,
   Globe,
@@ -11,6 +20,7 @@ import {
   Mic,
   MicOff,
   Monitor,
+  Moon,
   Music,
   Pause,
   Play,
@@ -22,17 +32,21 @@ import {
   Settings2,
   SkipBack,
   SkipForward,
+  Snowflake,
   Sparkles,
   Square,
+  Sun,
   Terminal,
   Tv,
   Volume2,
   VolumeX,
   Wifi,
   WifiOff,
+  Wind,
 } from "lucide-react";
+import { AdvancedDevicePanel } from "../components/AdvancedDevicePanel";
 import { api } from "../services/api";
-import type { LauncherApp, SystemOverview } from "../types/api";
+import type { AdvancedDevice, LauncherApp, SystemOverview, WeatherInfo } from "../types/api";
 
 interface DashboardPageProps {
   overview: SystemOverview | null;
@@ -55,6 +69,7 @@ interface DashboardPageProps {
   onGoToVoice: () => void;
   onGoToDomotica: () => void;
   onGoToScenes: () => void;
+  onNotice?: (message: string) => void;
 }
 
 const APP_ICONS: Record<string, typeof Tv> = {
@@ -65,6 +80,19 @@ const APP_ICONS: Record<string, typeof Tv> = {
   globe: Globe,
   "gamepad-2": Gamepad2,
   terminal: Terminal,
+};
+
+const WEATHER_ICONS: Record<string, typeof CloudSun> = {
+  sun: Sun,
+  moon: Moon,
+  "cloud-sun": CloudSun,
+  "cloud-moon": CloudMoon,
+  cloud: Cloud,
+  "cloud-drizzle": CloudDrizzle,
+  "cloud-rain": CloudRain,
+  "cloud-lightning": CloudLightning,
+  "cloud-fog": CloudFog,
+  snowflake: Snowflake,
 };
 
 export function DashboardPage({
@@ -86,12 +114,54 @@ export function DashboardPage({
   onGoToVoice,
   onGoToDomotica,
   onGoToScenes,
+  onNotice,
 }: DashboardPageProps) {
   const [now, setNow] = useState(() => new Date());
   const [online, setOnline] = useState(() => navigator.onLine);
   const [launchingId, setLaunchingId] = useState<string | null>(null);
   const [failedIcons, setFailedIcons] = useState<Record<string, boolean>>({});
   const [localVolume, setLocalVolume] = useState<number>(overview?.volume.level ?? 50);
+  const [weather, setWeather] = useState<WeatherInfo | null>(null);
+  const [weatherOpen, setWeatherOpen] = useState(false);
+  const [pinnedDevices, setPinnedDevices] = useState<AdvancedDevice[]>([]);
+  const [activeControlTab, setActiveControlTab] = useState<string>("tv");
+
+  const loadPinnedDevices = async (refresh = false) => {
+    try {
+      const res = await api.listAdvancedDevices(refresh, true);
+      const list = res.devices || [];
+      setPinnedDevices(list);
+      setActiveControlTab((cur) =>
+        cur === "tv" || list.some((d) => d.id === cur) ? cur : "tv"
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void loadPinnedDevices(false);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const fetchWeather = () => {
+      void api
+        .getWeather()
+        .then((w) => {
+          if (active) setWeather(w);
+        })
+        .catch(() => {
+          if (active) setWeather({ available: false });
+        });
+    };
+    fetchWeather();
+    const iv = window.setInterval(fetchWeather, 20 * 60 * 1000);
+    return () => {
+      active = false;
+      window.clearInterval(iv);
+    };
+  }, [overview?.location?.latitude, overview?.location?.longitude]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
@@ -160,14 +230,112 @@ export function DashboardPage({
 
   return (
     <div className="mx-auto flex h-full max-w-[1440px] flex-col gap-5">
-      {/* Franja superior: fila 1 = hora/fecha + acciones de voz; fila 2 = pastillas informativas */}
+      {/* Franja superior: fila 1 = hora/fecha + clima real + acciones de voz; fila 2 = 3 pastillas limpias */}
       <header className="flex flex-col gap-3 rounded-2xl border border-border bg-surface px-6 py-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-baseline gap-4">
-            <span className="text-4xl font-bold tracking-tight text-text-primary tabular-nums">
-              {timeString}
-            </span>
-            <span className="text-sm font-medium text-text-secondary">{dateString}</span>
+          <div className="flex flex-wrap items-center gap-5">
+            <div className="flex items-baseline gap-4">
+              <span className="text-4xl font-bold tracking-tight text-text-primary tabular-nums">
+                {timeString}
+              </span>
+              <span className="text-sm font-medium text-text-secondary">{dateString}</span>
+            </div>
+
+            {/* Clima real Open-Meteo al lado de la hora/fecha */}
+            <div className="relative">
+              {(() => {
+                const WIcon = WEATHER_ICONS[weather?.current?.icon || "cloud-sun"] || CloudSun;
+                const cur = weather?.current;
+                const today = weather?.today;
+                const tomorrow = weather?.tomorrow;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setWeatherOpen((prev) => !prev)}
+                      title={
+                        weather?.available
+                          ? "Clic para ver detalle y pronóstico de mañana"
+                          : weather?.message || "Sin conexión de clima"
+                      }
+                      className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-canvas/70 px-3 py-1.5 text-left transition hover:border-accent/60"
+                    >
+                      <WIcon className="h-5 w-5 shrink-0 text-accent" />
+                      {weather?.available && cur ? (
+                        <div className="leading-tight">
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="text-base font-bold tabular-nums text-text-primary">
+                              {Math.round(cur.temperature ?? 0)}°C
+                            </span>
+                            <span className="text-xs text-text-secondary">{cur.condition}</span>
+                          </div>
+                          {today && (
+                            <p className="text-[11px] tabular-nums text-text-muted">
+                              Máx {Math.round(today.temp_max ?? 0)}° / Mín {Math.round(today.temp_min ?? 0)}°
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-xs text-text-muted">--°C · Sin conexión</span>
+                      )}
+                    </button>
+
+                    {weatherOpen && weather?.available && cur && (
+                      <div className="absolute left-0 top-14 z-40 w-72 rounded-2xl border border-border bg-surface-elevated p-4 text-xs shadow-2xl space-y-3">
+                        <div className="flex items-center justify-between border-b border-border pb-2">
+                          <span className="font-semibold text-text-primary">
+                            Clima actual {weather.city_name ? `· ${weather.city_name}` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setWeatherOpen(false)}
+                            className="text-text-muted hover:text-text-primary"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div className="rounded-lg bg-canvas/80 p-2">
+                            <p className="text-[10px] text-text-muted">Sensación</p>
+                            <p className="mt-0.5 font-semibold text-text-primary tabular-nums">
+                              {cur.apparent_temperature != null ? `${Math.round(cur.apparent_temperature)}°C` : "--"}
+                            </p>
+                          </div>
+                          <div className="rounded-lg bg-canvas/80 p-2">
+                            <p className="flex items-center justify-center gap-0.5 text-[10px] text-text-muted">
+                              <Droplets className="h-3 w-3 text-accent" /> Humedad
+                            </p>
+                            <p className="mt-0.5 font-semibold text-text-primary tabular-nums">
+                              {cur.humidity != null ? `${cur.humidity}%` : "--"}
+                            </p>
+                          </div>
+                          <div className="rounded-lg bg-canvas/80 p-2">
+                            <p className="flex items-center justify-center gap-0.5 text-[10px] text-text-muted">
+                              <Wind className="h-3 w-3 text-accent" /> Viento
+                            </p>
+                            <p className="mt-0.5 font-semibold text-text-primary tabular-nums">
+                              {cur.wind_speed != null ? `${Math.round(cur.wind_speed)} km/h` : "--"}
+                            </p>
+                          </div>
+                        </div>
+                        {tomorrow && (
+                          <div className="rounded-xl border border-border bg-canvas/70 p-2.5">
+                            <p className="text-[11px] font-semibold text-accent">Pronóstico de mañana</p>
+                            <p className="mt-0.5 text-text-secondary">
+                              {tomorrow.condition} · Máx {Math.round(tomorrow.temp_max ?? 0)}° / Mín{" "}
+                              {Math.round(tomorrow.temp_min ?? 0)}°
+                              {tomorrow.precipitation_probability_max != null
+                                ? ` · Lluvia ${tomorrow.precipitation_probability_max}%`
+                                : ""}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
           </div>
 
           {/* Botones de acción de voz arriba a la derecha */}
@@ -213,29 +381,44 @@ export function DashboardPage({
           </div>
         </div>
 
-        {/* Fila inferior: exclusivamente pastillas informativas */}
+        {/* Fila inferior: 3 pastillas limpias (Red SSID/Ethernet, TV, Estado de voz) */}
         <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
-          <div
-            title="Widget de clima configurable en fases posteriores"
-            className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3 py-1.5 text-xs text-text-secondary"
-          >
-            <CloudSun className="h-3.5 w-3.5 text-accent" />
-            <span>Clima local · --°C</span>
-          </div>
-
-          <div className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3 py-1.5 text-xs">
-            {online ? (
-              <>
-                <Wifi className="h-3.5 w-3.5 text-active" />
-                <span className="text-text-secondary">En línea</span>
-              </>
-            ) : (
-              <>
-                <WifiOff className="h-3.5 w-3.5 text-amber-400" />
-                <span className="text-amber-300">Sin conexión</span>
-              </>
-            )}
-          </div>
+          {(() => {
+            const net = overview?.network;
+            const isOnline = net ? net.online : online;
+            const netType = net?.net_type || (isOnline ? "unknown" : "offline");
+            const ssid = net?.ssid || null;
+            const netLabel = !isOnline || netType === "offline"
+              ? "Sin conexión"
+              : netType === "wifi"
+                ? ssid || "Wi-Fi · En línea"
+                : netType === "ethernet"
+                  ? "Ethernet · En línea"
+                  : "En línea";
+            return (
+              <div
+                title={ssid ? `Red Wi-Fi: ${ssid}` : netLabel}
+                className="flex items-center gap-2 rounded-xl border border-border bg-canvas/80 px-3 py-1.5 text-xs"
+              >
+                {!isOnline || netType === "offline" ? (
+                  <>
+                    <WifiOff className="h-3.5 w-3.5 text-amber-400" />
+                    <span className="text-amber-300">Sin conexión</span>
+                  </>
+                ) : netType === "ethernet" ? (
+                  <>
+                    <Cable className="h-3.5 w-3.5 text-active" />
+                    <span className="text-text-secondary">{netLabel}</span>
+                  </>
+                ) : (
+                  <>
+                    <Wifi className="h-3.5 w-3.5 text-active" />
+                    <span className="max-w-[180px] truncate text-text-secondary">{netLabel}</span>
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           <button
             type="button"
@@ -355,7 +538,59 @@ export function DashboardPage({
         </div>
       </section>
 
-      {/* Acciones rápidas reales de Fase 1: Multimedia + Volumen + Keep-Awake */}
+      {/* Selector dinámico TV / Otros dispositivos fijados (solo visible si al menos 1 tiene show_on_dashboard=true) */}
+      {pinnedDevices.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex flex-wrap rounded-xl border border-border bg-surface p-1">
+            <button
+              type="button"
+              onClick={() => setActiveControlTab("tv")}
+              className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                activeControlTab === "tv"
+                  ? "bg-accent text-slate-950"
+                  : "text-text-secondary hover:text-text-primary"
+              }`}
+            >
+              <Tv className="h-3.5 w-3.5" />
+              <span>TV / Multimedia</span>
+            </button>
+            {pinnedDevices.map((dev) => (
+              <button
+                key={dev.id}
+                type="button"
+                onClick={() => setActiveControlTab(dev.id)}
+                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  activeControlTab === dev.id
+                    ? "bg-accent text-slate-950"
+                    : "text-text-secondary hover:text-text-primary"
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                <span>{dev.display_name || dev.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {pinnedDevices.length > 0 && activeControlTab !== "tv" ? (
+        (() => {
+          const activeDev = pinnedDevices.find((d) => d.id === activeControlTab);
+          return activeDev ? (
+            <AdvancedDevicePanel
+              device={activeDev}
+              onDeviceUpdated={(updated) =>
+                setPinnedDevices((prev) =>
+                  prev.map((d) => (d.id === updated.id ? updated : d))
+                )
+              }
+              onRefreshAll={() => loadPinnedDevices(true)}
+              onNotice={onNotice}
+            />
+          ) : null;
+        })()
+      ) : (
+      /* Acciones rápidas reales de Fase 1: Multimedia + Volumen + Keep-Awake */
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         {/* Control Multimedia (Windows SMTC + SendInput fallback) */}
         <div className="rounded-2xl border border-border bg-surface p-5">
@@ -512,6 +747,7 @@ export function DashboardPage({
           </div>
         </div>
       </section>
+      )}
 
       {/* Widgets reales de Fase 3: Domótica rápida, Escenas rápidas y Próximo horario / Temporizadores */}
       <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -542,7 +778,19 @@ export function DashboardPage({
                       </span>
                     )}
                   </div>
-                  {dev.supports_power !== false ? (
+                  {dev.category === "sd" || dev.device_type === "vacuum" || dev.is_vacuum ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pinned = pinnedDevices.find((p) => p.id === dev.id);
+                        if (pinned) setActiveControlTab(pinned.id);
+                        else onGoToDomotica();
+                      }}
+                      className="rounded-lg border border-accent/40 bg-accent/15 px-2.5 py-1 text-[11px] font-semibold text-accent hover:bg-accent/25"
+                    >
+                      Controlar
+                    </button>
+                  ) : dev.supports_power !== false ? (
                     <div className="flex gap-1">
                       <button
                         type="button"
@@ -601,10 +849,13 @@ export function DashboardPage({
                 <button
                   key={sc.id}
                   type="button"
-                  onClick={() => onRunQuickScene(sc.id)}
-                  className="rounded-xl border border-border bg-canvas/80 px-3 py-2 text-xs font-semibold text-text-primary transition hover:border-accent hover:text-accent"
+                  disabled={!sc.enabled}
+                  title={!sc.enabled ? "Escena deshabilitada" : `Ejecutar ${sc.name}`}
+                  onClick={() => sc.enabled && onRunQuickScene(sc.id)}
+                  className="rounded-xl border border-border bg-canvas/80 px-3 py-2 text-xs font-semibold text-text-primary transition hover:border-accent hover:text-accent disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-border disabled:hover:text-text-primary"
                 >
                   {sc.name}
+                  {!sc.enabled && <span className="ml-1 text-[10px] font-normal text-text-muted">(Pausada)</span>}
                 </button>
               ))}
             </div>

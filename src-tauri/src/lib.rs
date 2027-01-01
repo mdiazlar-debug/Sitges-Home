@@ -84,6 +84,37 @@ struct TrayItemsState {
 }
 
 #[tauri::command]
+async fn save_backup_dialog(default_name: String, data: Vec<u8>) -> Result<serde_json::Value, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Guardar respaldo cifrado de Sitges Home")
+            .set_file_name(&default_name)
+            .add_filter("Respaldo Sitges Home (*.sitgesbackup)", &["sitgesbackup"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| format!("Error abriendo diálogo de guardado: {e}"))?;
+
+    let Some(mut path) = picked else {
+        return Ok(serde_json::json!({
+            "saved": false,
+            "cancelled": true
+        }));
+    };
+
+    if path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase() != "sitgesbackup" {
+        path.set_extension("sitgesbackup");
+    }
+
+    fs::write(&path, data).map_err(|e| format!("No se pudo escribir el archivo: {e}"))?;
+    Ok(serde_json::json!({
+        "saved": true,
+        "cancelled": false,
+        "path": path.to_string_lossy().to_string()
+    }))
+}
+
+#[tauri::command]
 fn get_shell_info() -> serde_json::Value {
     serde_json::json!({
         "app": "Sitges Home",
@@ -91,6 +122,47 @@ fn get_shell_info() -> serde_json::Value {
         "license": "GPL-3.0-only",
         "overlay_window": "voice-overlay"
     })
+}
+
+fn build_tray_icon_with_badge(
+    app: &tauri::AppHandle,
+    dot_rgba: Option<[u8; 4]>,
+) -> Option<tauri::image::Image<'static>> {
+    let base = app.default_window_icon()?;
+    let w = base.width();
+    let h = base.height();
+    let mut rgba = base.rgba().to_vec();
+
+    if let Some(color) = dot_rgba {
+        let radius = ((w.min(h) as f32) * 0.22).max(3.0);
+        let border = radius + 1.5;
+        let cx = (w as f32) - border - 1.0;
+        let cy = (h as f32) - border - 1.0;
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32) - cx;
+                let dy = (y as f32) - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= border {
+                    let idx = ((y * w + x) * 4) as usize;
+                    if idx + 3 < rgba.len() {
+                        if dist <= radius {
+                            rgba[idx] = color[0];
+                            rgba[idx + 1] = color[1];
+                            rgba[idx + 2] = color[2];
+                            rgba[idx + 3] = color[3];
+                        } else {
+                            rgba[idx] = 11;
+                            rgba[idx + 1] = 18;
+                            rgba[idx + 2] = 32;
+                            rgba[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(tauri::image::Image::new_owned(rgba, w, h))
 }
 
 #[tauri::command]
@@ -135,6 +207,16 @@ fn update_tray_state(
     }
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(tooltip));
+        let dot = if mic_muted {
+            Some([244, 63, 94, 255]) // #F43F5E (mic silenciado)
+        } else if listening {
+            Some([16, 185, 129, 255]) // #10B981 (escuchando)
+        } else {
+            None // logo oficial limpio en pausa
+        };
+        if let Some(img) = build_tray_icon_with_badge(&app, dot) {
+            let _ = tray.set_icon(Some(img));
+        }
     }
     Ok(())
 }
@@ -225,6 +307,7 @@ pub fn run() {
         ))
         .invoke_handler(tauri::generate_handler![
             get_shell_info,
+            save_backup_dialog,
             set_voice_overlay,
             update_tray_state
         ])

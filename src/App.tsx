@@ -7,7 +7,7 @@ import { AppsEditorPage } from "./pages/AppsEditorPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { DomoticsPage } from "./pages/DomoticsPage";
 import { FixturesPage } from "./pages/FixturesPage";
-import { PlaceholderPage } from "./pages/PlaceholderPage";
+import { MobileRemotePage } from "./pages/MobileRemotePage";
 import { ScenesSchedulesPage } from "./pages/ScenesSchedulesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { VoiceAiPage } from "./pages/VoiceAiPage";
@@ -38,6 +38,13 @@ const DEFAULT_AUTH: AuthStatus = {
 
 export function App() {
   const [section, setSection] = useState<NavSection>("dashboard");
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("sitges_sidebar_open") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [apps, setApps] = useState<LauncherApp[]>([]);
   const [fixtures, setFixtures] = useState<FixtureInfo[]>([]);
@@ -232,7 +239,8 @@ export function App() {
           event === "fixture_updated" ||
           event === "mic_state" ||
           event === "timers_updated" ||
-          event === "scene_executed"
+          event === "scene_executed" ||
+          event === "auth_updated"
         ) {
           refreshAll();
         }
@@ -437,9 +445,20 @@ export function App() {
     await api.powerAction(action);
   };
 
+  const handleSidebarOpenChange = useCallback((next: boolean) => {
+    setSidebarOpen(next);
+    try {
+      window.localStorage.setItem("sitges_sidebar_open", String(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-text-primary">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-text-primary">
       <Sidebar
+        open={sidebarOpen}
+        onOpenChange={handleSidebarOpenChange}
         activeSection={section}
         onSelect={setSection}
         auth={overview?.auth ?? DEFAULT_AUTH}
@@ -471,6 +490,7 @@ export function App() {
             onGoToVoice={() => setSection("voice_ai")}
             onGoToDomotica={() => setSection("domotica")}
             onGoToScenes={() => setSection("scenes")}
+            onNotice={showNotice}
           />
         )}
 
@@ -525,7 +545,7 @@ export function App() {
           />
         )}
 
-        {section === "remote" && <PlaceholderPage section="remote" />}
+        {section === "remote" && <MobileRemotePage onNotice={showNotice} />}
 
         {/* Toast de estado */}
         {notice && (

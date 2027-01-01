@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { OllamaGuideModal } from "../components/OllamaGuideModal";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import { api } from "../services/api";
 import type {
   AIProviderInfo,
@@ -524,18 +525,24 @@ export function VoiceAiPage({
                     &ldquo;Probar 3 veces&rdquo; es solo una prueba de detección. Si decís un nombre propio que Vosk no conoce, podés guardar literalmente lo que escuchó como alias fonético.
                   </p>
                 </div>
-                <label className="flex cursor-pointer items-center gap-2 text-text-secondary">
-                  <input
-                    type="checkbox"
+                <div
+                  onClick={async () => {
+                    await api.updateVoiceConfig({ wake_debug_log: !Boolean(cfg?.wake_debug_log) });
+                    await onRefreshGlobal();
+                  }}
+                  className="flex cursor-pointer items-center gap-2 text-text-secondary"
+                >
+                  <ToggleSwitch
                     checked={Boolean(cfg?.wake_debug_log)}
-                    onChange={async (e) => {
-                      await api.updateVoiceConfig({ wake_debug_log: e.target.checked });
+                    onChange={async (next) => {
+                      await api.updateVoiceConfig({ wake_debug_log: next });
                       await onRefreshGlobal();
                     }}
-                    className="h-3.5 w-3.5 accent-[#0EA5E9]"
+                    size="sm"
+                    ariaLabel="Log Vosk en consola"
                   />
                   <span>Log Vosk en consola</span>
-                </label>
+                </div>
               </div>
 
               {voiceStatus?.test_mode_active && (
@@ -683,62 +690,142 @@ export function VoiceAiPage({
                 </div>
               </div>
 
-              <label className="mt-3 flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-3.5 py-2 text-xs">
+              <div
+                onClick={async () => {
+                  await api.updateVoiceConfig({
+                    stt_cloud_groq_enabled: !Boolean(cfg?.stt_cloud_groq_enabled),
+                  });
+                  await onRefreshGlobal();
+                }}
+                className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2 text-xs"
+              >
                 <span className="text-text-secondary">
                   STT rápido en la nube (Groq Whisper, opcional si cargaste clave Groq)
                 </span>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
                   checked={Boolean(cfg?.stt_cloud_groq_enabled)}
-                  onChange={async (e) => {
-                    await api.updateVoiceConfig({ stt_cloud_groq_enabled: e.target.checked });
+                  onChange={async (next) => {
+                    await api.updateVoiceConfig({ stt_cloud_groq_enabled: next });
                     await onRefreshGlobal();
                   }}
-                  className="h-4 w-4 accent-[#0EA5E9]"
+                  size="sm"
+                  ariaLabel="STT rápido en la nube Groq Whisper"
                 />
-              </label>
+              </div>
             </div>
 
             <div className="space-y-3 rounded-2xl border border-border bg-surface p-5">
               <h3 className="text-base font-semibold text-text-primary">
                 Audio ducking y Overlay TV
               </h3>
-              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm">
+              <div
+                onClick={async () => {
+                  await api.updateVoiceConfig({
+                    voice_auto_listen_on_start: !Boolean(cfg?.voice_auto_listen_on_start),
+                  });
+                  await onRefreshGlobal();
+                }}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm"
+              >
+                <div>
+                  <span className="block text-text-secondary">
+                    Iniciar escucha de voz automáticamente al abrir Sitges Home
+                  </span>
+                  <span className="block text-[11px] text-text-muted">
+                    Activa la detección de la palabra de activación apenas inicia la app.
+                  </span>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(cfg?.voice_auto_listen_on_start)}
+                  onChange={async (next) => {
+                    await api.updateVoiceConfig({ voice_auto_listen_on_start: next });
+                    await onRefreshGlobal();
+                  }}
+                  size="sm"
+                  ariaLabel="Iniciar escucha automáticamente al abrir"
+                />
+              </div>
+              <div
+                onClick={async () => {
+                  await api.updateVoiceConfig({ ducking_enabled: !Boolean(cfg?.ducking_enabled ?? true) });
+                  await onRefreshGlobal();
+                }}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm"
+              >
                 <span className="text-text-secondary">Bajar volumen al detectar wake word</span>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
                   checked={Boolean(cfg?.ducking_enabled ?? true)}
-                  onChange={async (e) => {
-                    await api.updateVoiceConfig({ ducking_enabled: e.target.checked });
+                  onChange={async (next) => {
+                    await api.updateVoiceConfig({ ducking_enabled: next });
                     await onRefreshGlobal();
                   }}
-                  className="h-4 w-4 accent-[#0EA5E9]"
+                  size="sm"
+                  ariaLabel="Bajar volumen al detectar wake word"
                 />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm">
+              </div>
+              <div
+                onClick={async () => {
+                  await api.updateVoiceConfig({
+                    pause_media_on_wake: !Boolean(cfg?.pause_media_on_wake ?? true),
+                  });
+                  await onRefreshGlobal();
+                }}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm"
+              >
                 <span className="text-text-secondary">Pausar reproducción (SMTC) al hablar</span>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
                   checked={Boolean(cfg?.pause_media_on_wake ?? true)}
-                  onChange={async (e) => {
-                    await api.updateVoiceConfig({ pause_media_on_wake: e.target.checked });
+                  onChange={async (next) => {
+                    await api.updateVoiceConfig({ pause_media_on_wake: next });
                     await onRefreshGlobal();
                   }}
-                  className="h-4 w-4 accent-[#0EA5E9]"
+                  size="sm"
+                  ariaLabel="Pausar reproducción al hablar"
                 />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm">
+              </div>
+              <div
+                onClick={async () => {
+                  await api.updateVoiceConfig({ barge_in_enabled: !Boolean(cfg?.barge_in_enabled) });
+                  await onRefreshGlobal();
+                }}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm"
+              >
                 <span className="text-text-secondary">Interrumpir respuesta con wake word (barge-in)</span>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
                   checked={Boolean(cfg?.barge_in_enabled)}
-                  onChange={async (e) => {
-                    await api.updateVoiceConfig({ barge_in_enabled: e.target.checked });
+                  onChange={async (next) => {
+                    await api.updateVoiceConfig({ barge_in_enabled: next });
                     await onRefreshGlobal();
                   }}
-                  className="h-4 w-4 accent-[#0EA5E9]"
+                  size="sm"
+                  ariaLabel="Interrumpir respuesta con wake word"
                 />
-              </label>
+              </div>
+              <div
+                onClick={async () => {
+                  await api.updateVoiceConfig({
+                    voice_follow_up_after_reply: !Boolean(cfg?.voice_follow_up_after_reply),
+                  });
+                  await onRefreshGlobal();
+                }}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm"
+              >
+                <div>
+                  <span className="block text-text-secondary">Modo conversación continua tras responder</span>
+                  <span className="block text-[11px] text-text-muted">
+                    Desactivado por defecto (1 orden → 1 respuesta → vuelve a reposo).
+                  </span>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(cfg?.voice_follow_up_after_reply)}
+                  onChange={async (next) => {
+                    await api.updateVoiceConfig({ voice_follow_up_after_reply: next });
+                    await onRefreshGlobal();
+                  }}
+                  size="sm"
+                  ariaLabel="Modo conversación continua tras responder"
+                />
+              </div>
               <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-3.5 py-2.5 text-sm">
                 <span className="text-text-secondary">Auto-ocultar overlay (segundos)</span>
                 <input
@@ -1022,31 +1109,93 @@ export function VoiceAiPage({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3 text-xs">
-              <label className="flex cursor-pointer items-center gap-2 text-text-secondary">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="font-medium text-text-secondary">
+                  Color del overlay · Capa 1 (Local):
+                </span>
                 <input
-                  type="checkbox"
-                  checked={Boolean(aiData.auto_fallback ?? true)}
+                  type="color"
+                  value={aiData.overlay_color_layer1 || "#10B981"}
                   onChange={async (e) => {
-                    await api.setAiFallbackSettings({ auto_fallback: e.target.checked });
+                    const hex = e.target.value.toUpperCase();
+                    setAiData((prev) => (prev ? { ...prev, overlay_color_layer1: hex } : prev));
+                    await api.setLayer1OverlayColor(hex);
+                  }}
+                  className="h-7 w-9 cursor-pointer rounded-lg border border-border bg-canvas p-0.5"
+                />
+                <span
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: `${aiData.overlay_color_layer1 || "#10B981"}22`,
+                    color: aiData.overlay_color_layer1 || "#10B981",
+                    border: `1px solid ${aiData.overlay_color_layer1 || "#10B981"}55`,
+                  }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: aiData.overlay_color_layer1 || "#10B981" }}
+                  />
+                  <span>Capa 1 · Local</span>
+                  <code className="font-mono text-[10px] opacity-80">
+                    {aiData.overlay_color_layer1 || "#10B981"}
+                  </code>
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const def = aiData.default_overlay_color_layer1 || "#10B981";
+                    await api.setLayer1OverlayColor(def);
                     await loadAll();
                   }}
-                  className="h-4 w-4 accent-[#0EA5E9]"
+                  className="text-[11px] text-text-muted hover:text-accent"
+                >
+                  Restaurar
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3 text-xs">
+              <div
+                onClick={async () => {
+                  await api.setAiFallbackSettings({
+                    auto_fallback: !Boolean(aiData.auto_fallback ?? true),
+                  });
+                  await loadAll();
+                }}
+                className="flex cursor-pointer items-center gap-2.5 text-text-secondary"
+              >
+                <ToggleSwitch
+                  checked={Boolean(aiData.auto_fallback ?? true)}
+                  onChange={async (next) => {
+                    await api.setAiFallbackSettings({ auto_fallback: next });
+                    await loadAll();
+                  }}
+                  size="sm"
+                  ariaLabel="Fallback automático de IA"
                 />
                 <span>Fallback automático si una IA se queda sin cupo o crédito (usa el orden de prioridad ↑ / ↓)</span>
-              </label>
+              </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-text-secondary">
-                <input
-                  type="checkbox"
+              <div
+                onClick={async () => {
+                  await api.setAiFallbackSettings({
+                    fallback_tts_notice: !Boolean(aiData.fallback_tts_notice ?? true),
+                  });
+                  await loadAll();
+                }}
+                className="flex cursor-pointer items-center gap-2.5 text-text-secondary"
+              >
+                <ToggleSwitch
                   checked={Boolean(aiData.fallback_tts_notice ?? true)}
-                  onChange={async (e) => {
-                    await api.setAiFallbackSettings({ fallback_tts_notice: e.target.checked });
+                  onChange={async (next) => {
+                    await api.setAiFallbackSettings({ fallback_tts_notice: next });
                     await loadAll();
                   }}
-                  className="h-4 w-4 accent-[#0EA5E9]"
+                  size="sm"
+                  ariaLabel="Aviso breve por voz al cambiar de IA"
                 />
                 <span>Aviso breve por voz al cambiar de IA</span>
-              </label>
+              </div>
             </div>
 
             <p className="text-[11px] text-text-muted">
@@ -1245,15 +1394,18 @@ export function VoiceAiPage({
                     )}
 
                     {p.id === "openrouter" && (
-                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-text-secondary">
-                        <input
-                          type="checkbox"
+                      <div
+                        onClick={() => setOpenRouterFreeOnly((prev) => !prev)}
+                        className="flex cursor-pointer items-center gap-2 text-[11px] text-text-secondary"
+                      >
+                        <ToggleSwitch
                           checked={openRouterFreeOnly}
-                          onChange={(e) => setOpenRouterFreeOnly(e.target.checked)}
-                          className="accent-[#10B981]"
+                          onChange={setOpenRouterFreeOnly}
+                          size="sm"
+                          ariaLabel="Solo modelos gratuitos OpenRouter"
                         />
                         <span>Solo modelos :free / $0</span>
-                      </label>
+                      </div>
                     )}
                   </div>
 
@@ -1369,7 +1521,52 @@ export function VoiceAiPage({
                     </div>
                   )}
 
-                  {/* Alias editables por voz */}
+                  {/* Alias editables por voz + Color del overlay */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-canvas/50 px-3 py-2 text-xs">
+                    <span className="text-[11px] font-medium text-text-muted">Color del overlay</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={p.overlay_color || p.default_overlay_color || "#0EA5E9"}
+                        onChange={async (e) => {
+                          const hex = e.target.value.toUpperCase();
+                          setAiData((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  providers: prev.providers.map((item) =>
+                                    item.id === p.id ? { ...item, overlay_color: hex } : item
+                                  ),
+                                }
+                              : prev
+                          );
+                          await api.updateAiProvider(p.id, { overlay_color: hex });
+                        }}
+                        className="h-6 w-8 cursor-pointer rounded border border-border bg-surface p-0.5"
+                      />
+                      <code
+                        className="rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold"
+                        style={{
+                          backgroundColor: `${p.overlay_color || p.default_overlay_color || "#0EA5E9"}22`,
+                          color: p.overlay_color || p.default_overlay_color || "#0EA5E9",
+                        }}
+                      >
+                        {p.overlay_color || p.default_overlay_color || "#0EA5E9"}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const def = p.default_overlay_color || "#0EA5E9";
+                          await api.updateAiProvider(p.id, { overlay_color: def });
+                          await loadAll();
+                        }}
+                        className="text-[11px] text-text-muted hover:text-accent"
+                      >
+                        Restaurar
+                      </button>
+                    </div>
+                  </div>
+
                   <div>
                     <p className="mb-1.5 text-[11px] font-medium text-text-muted">
                       Alias de voz (chips):
@@ -1551,15 +1748,18 @@ export function VoiceAiPage({
                 placeholder='Ej. "consultá a gemini qué hora es en Tokio" o "apagá la compu"'
                 className="min-w-[260px] flex-1 rounded-xl border border-border bg-canvas px-4 py-2.5 text-sm text-text-primary outline-none focus:border-accent"
               />
-              <label className="flex items-center gap-2 rounded-xl border border-border bg-canvas px-3 text-xs text-text-secondary">
-                <input
-                  type="checkbox"
+              <div
+                onClick={() => setTestSimulate((prev) => !prev)}
+                className="flex cursor-pointer items-center gap-2 rounded-xl border border-border bg-canvas px-3 text-xs text-text-secondary"
+              >
+                <ToggleSwitch
                   checked={testSimulate}
-                  onChange={(e) => setTestSimulate(e.target.checked)}
-                  className="accent-[#0EA5E9]"
+                  onChange={setTestSimulate}
+                  size="sm"
+                  ariaLabel="Solo simular prueba"
                 />
                 <span>Solo simular</span>
-              </label>
+              </div>
               <button
                 type="button"
                 disabled={runningRouterTest}

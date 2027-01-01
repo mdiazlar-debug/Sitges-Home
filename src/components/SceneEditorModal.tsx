@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, X } from "lucide-react";
+import { ToggleSwitch } from "./ToggleSwitch";
 import type { LauncherApp, SceneItem } from "../types/api";
 
 export interface DomoticsDeviceOption {
@@ -14,10 +15,14 @@ export interface TvDeviceOption {
   name: string;
 }
 
-export interface SceneStepDraft {
+export interface SceneStepPayload {
   type: string;
   params: Record<string, unknown>;
   delay_seconds: number;
+}
+
+interface DraftStep extends SceneStepPayload {
+  client_id: string;
 }
 
 interface SceneEditorModalProps {
@@ -31,7 +36,7 @@ interface SceneEditorModalProps {
     aliases: string[];
     announcement: string;
     enabled: boolean;
-    steps: SceneStepDraft[];
+    steps: SceneStepPayload[];
   }) => Promise<void>;
 }
 
@@ -61,6 +66,25 @@ type StepCategory =
   | "media_action"
   | "tts";
 
+let fallbackStepSeq = 1;
+function nextStepClientId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `step_${Date.now()}_${fallbackStepSeq++}`;
+}
+
+function cloneStepsWithIds(
+  rawSteps: Array<{ type: string; params: Record<string, unknown>; delay_seconds?: number }> | undefined
+): DraftStep[] {
+  return (rawSteps || []).map((st) => ({
+    client_id: nextStepClientId(),
+    type: String(st.type || "pc_volume"),
+    params: JSON.parse(JSON.stringify(st.params || {})) as Record<string, unknown>,
+    delay_seconds: Number(st.delay_seconds || 0),
+  }));
+}
+
 export function SceneEditorModal({
   scene,
   domoticsDevices,
@@ -69,120 +93,156 @@ export function SceneEditorModal({
   onClose,
   onSave,
 }: SceneEditorModalProps) {
+  const sceneKey = scene?.id ?? "__new__";
+  const initializedKeyRef = useRef<string | null>(null);
+
   const [name, setName] = useState(scene?.name || "");
   const [aliasesText, setAliasesText] = useState((scene?.aliases || []).join(", "));
   const [announcement, setAnnouncement] = useState(scene?.announcement || "");
   const [enabled, setEnabled] = useState(scene ? scene.enabled : true);
-  const [steps, setSteps] = useState<SceneStepDraft[]>(
-    (scene?.steps || []).map((st) => ({
-      type: st.type,
-      params: { ...(st.params || {}) },
-      delay_seconds: Number(st.delay_seconds || 0),
-    }))
-  );
+  const [draftSteps, setDraftSteps] = useState<DraftStep[]>(() => cloneStepsWithIds(scene?.steps));
+  const [isDirty, setIsDirty] = useState(false);
+
   const [newStepCat, setNewStepCat] = useState<StepCategory>(
     domoticsDevices.length > 0 ? "domotics" : "pc_volume"
   );
   const [saving, setSaving] = useState(false);
 
-  const addStep = () => {
-    let draft: SceneStepDraft;
+  // Inicializar borrador UNA SOLA VEZ al abrir o al cambiar de scene.id (nunca pisar al agregar pasos)
+  useEffect(() => {
+    if (initializedKeyRef.current === sceneKey) return;
+    initializedKeyRef.current = sceneKey;
+    setName(scene?.name || "");
+    setAliasesText((scene?.aliases || []).join(", "));
+    setAnnouncement(scene?.announcement || "");
+    setEnabled(scene ? scene.enabled : true);
+    setDraftSteps(cloneStepsWithIds(scene?.steps));
+    setIsDirty(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sceneKey]);
+
+  const createDefaultStep = (): DraftStep => {
+    const client_id = nextStepClientId();
     if (newStepCat === "domotics") {
       const first = domoticsDevices[0];
       if (!first) {
-        draft = { type: "tuya_power", params: { device_id: "", on: true }, delay_seconds: 0 };
-      } else if (first.provider === "sonoff_lan") {
-        draft = { type: "sonoff_power", params: { device_id: first.id, on: true }, delay_seconds: 0 };
-      } else if (first.provider === "home_assistant") {
-        draft = { type: "ha_action", params: { entity_id: first.id, action: "turn_on" }, delay_seconds: 0 };
-      } else {
-        draft = { type: "tuya_power", params: { device_id: first.id, on: true }, delay_seconds: 0 };
+        return { client_id, type: "tuya_power", params: { device_id: "", on: true }, delay_seconds: 0 };
       }
-    } else if (newStepCat === "android_tv_key") {
-      draft = {
+      if (first.provider === "sonoff_lan") {
+        return { client_id, type: "sonoff_power", params: { device_id: first.id, on: true }, delay_seconds: 0 };
+      }
+      if (first.provider === "home_assistant") {
+        return { client_id, type: "ha_action", params: { entity_id: first.id, action: "turn_on" }, delay_seconds: 0 };
+      }
+      return { client_id, type: "tuya_power", params: { device_id: first.id, on: true }, delay_seconds: 0 };
+    }
+    if (newStepCat === "android_tv_key") {
+      return {
+        client_id,
         type: "android_tv_key",
         params: { tv_id: tvs[0]?.id || "", key: "POWER" },
         delay_seconds: 0,
       };
-    } else if (newStepCat === "launch_app") {
-      draft = {
+    }
+    if (newStepCat === "launch_app") {
+      return {
+        client_id,
         type: "launch_app",
         params: { app_id: launcherApps[0]?.id || "" },
         delay_seconds: 0,
       };
-    } else if (newStepCat === "pc_volume") {
-      draft = { type: "pc_volume", params: { level: 60 }, delay_seconds: 0 };
-    } else if (newStepCat === "keep_awake") {
-      draft = { type: "keep_awake", params: { enabled: true }, delay_seconds: 0 };
-    } else if (newStepCat === "media_action") {
-      draft = { type: "media_action", params: { action: "play_pause" }, delay_seconds: 0 };
-    } else {
-      draft = { type: "tts", params: { text: "" }, delay_seconds: 0 };
     }
-    setSteps((prev) => [...prev, draft]);
+    if (newStepCat === "pc_volume") {
+      return { client_id, type: "pc_volume", params: { level: 60 }, delay_seconds: 0 };
+    }
+    if (newStepCat === "keep_awake") {
+      return { client_id, type: "keep_awake", params: { enabled: true }, delay_seconds: 0 };
+    }
+    if (newStepCat === "media_action") {
+      return { client_id, type: "media_action", params: { action: "play_pause" }, delay_seconds: 0 };
+    }
+    return { client_id, type: "tts", params: { text: "" }, delay_seconds: 0 };
   };
 
-  const updateStep = (idx: number, patch: Partial<SceneStepDraft>) => {
-    setSteps((prev) => prev.map((st, i) => (i === idx ? { ...st, ...patch } : st)));
+  const addStep = () => {
+    const fresh = createDefaultStep();
+    setDraftSteps((prev) => [...prev, fresh]);
+    setIsDirty(true);
   };
 
-  const moveStep = (idx: number, dir: -1 | 1) => {
-    const target = idx + dir;
-    if (target < 0 || target >= steps.length) return;
-    setSteps((prev) => {
+  const updateStepById = (clientId: string, updater: (cur: DraftStep) => DraftStep) => {
+    setDraftSteps((prev) => prev.map((st) => (st.client_id === clientId ? updater(st) : st)));
+    setIsDirty(true);
+  };
+
+  const moveStepById = (clientId: string, dir: -1 | 1) => {
+    setDraftSteps((prev) => {
+      const idx = prev.findIndex((st) => st.client_id === clientId);
+      const target = idx + dir;
+      if (idx < 0 || target < 0 || target >= prev.length) return prev;
       const next = [...prev];
       const [item] = next.splice(idx, 1);
       next.splice(target, 0, item);
       return next;
     });
+    setIsDirty(true);
   };
 
-  const removeStep = (idx: number) => {
-    setSteps((prev) => prev.filter((_, i) => i !== idx));
+  const removeStepById = (clientId: string) => {
+    setDraftSteps((prev) => prev.filter((st) => st.client_id !== clientId));
+    setIsDirty(true);
   };
 
-  const getDomoticsKey = (step: SceneStepDraft) => {
+  const getDomoticsKey = (step: DraftStep) => {
     if (step.type === "ha_action") return `home_assistant:${String(step.params.entity_id || "")}`;
     if (step.type === "sonoff_power") return `sonoff_lan:${String(step.params.device_id || "")}`;
     return `tuya_lan:${String(step.params.device_id || "")}`;
   };
 
-  const handleDomoticsDeviceChange = (idx: number, composite: string) => {
+  const handleDomoticsDeviceChange = (clientId: string, composite: string) => {
     const [prov, ...rest] = composite.split(":");
     const id = rest.join(":");
-    const cur = steps[idx];
-    const isOn =
-      cur.type === "ha_action"
-        ? cur.params.action !== "turn_off"
-        : Boolean(cur.params.on ?? true);
+    updateStepById(clientId, (cur) => {
+      const isOn =
+        cur.type === "ha_action"
+          ? cur.params.action !== "turn_off"
+          : Boolean(cur.params.on ?? true);
 
-    if (prov === "sonoff_lan") {
-      updateStep(idx, { type: "sonoff_power", params: { device_id: id, on: isOn } });
-    } else if (prov === "home_assistant") {
-      updateStep(idx, {
-        type: "ha_action",
-        params: { entity_id: id, action: isOn ? "turn_on" : "turn_off" },
-      });
-    } else {
-      updateStep(idx, { type: "tuya_power", params: { device_id: id, on: isOn } });
-    }
+      if (prov === "sonoff_lan") {
+        return { ...cur, type: "sonoff_power", params: { device_id: id, on: isOn } };
+      }
+      if (prov === "home_assistant") {
+        return { ...cur, type: "ha_action", params: { entity_id: id, action: isOn ? "turn_on" : "turn_off" } };
+      }
+      return { ...cur, type: "tuya_power", params: { device_id: id, on: isOn } };
+    });
   };
 
-  const handleDomoticsPowerChange = (idx: number, on: boolean) => {
-    const cur = steps[idx];
-    if (cur.type === "ha_action") {
-      updateStep(idx, {
-        params: { ...cur.params, action: on ? "turn_on" : "turn_off" },
-      });
-    } else {
-      updateStep(idx, { params: { ...cur.params, on } });
+  const handleDomoticsPowerChange = (clientId: string, on: boolean) => {
+    updateStepById(clientId, (cur) => {
+      if (cur.type === "ha_action") {
+        return { ...cur, params: { ...cur.params, action: on ? "turn_on" : "turn_off" } };
+      }
+      return { ...cur, params: { ...cur.params, on } };
+    });
+  };
+
+  const handleRequestClose = () => {
+    if (isDirty && !window.confirm("Hay cambios sin guardar. ¿Salir igual?")) {
+      return;
     }
+    onClose();
   };
 
   const handleSubmit = async () => {
     if (!name.trim()) return;
     setSaving(true);
     try {
+      const cleanSteps: SceneStepPayload[] = draftSteps.map(({ type, params, delay_seconds }) => ({
+        type,
+        params,
+        delay_seconds,
+      }));
       await onSave({
         name: name.trim(),
         aliases: aliasesText
@@ -191,8 +251,9 @@ export function SceneEditorModal({
           .filter(Boolean),
         announcement: announcement.trim(),
         enabled,
-        steps,
+        steps: cleanSteps,
       });
+      setIsDirty(false);
       onClose();
     } finally {
       setSaving(false);
@@ -214,7 +275,7 @@ export function SceneEditorModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="rounded-lg p-1.5 text-text-muted hover:bg-canvas hover:text-text-primary"
           >
             <X className="h-5 w-5" />
@@ -229,7 +290,10 @@ export function SceneEditorModal({
               <label className="mb-1 block text-xs font-medium text-text-secondary">Nombre</label>
               <input
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setIsDirty(true);
+                }}
                 placeholder="Ej. Modo Cine"
                 className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-sm text-text-primary focus:border-accent focus:outline-none"
               />
@@ -240,7 +304,10 @@ export function SceneEditorModal({
               </label>
               <input
                 value={aliasesText}
-                onChange={(e) => setAliasesText(e.target.value)}
+                onChange={(e) => {
+                  setAliasesText(e.target.value);
+                  setIsDirty(true);
+                }}
                 placeholder="Ej. modo cine, cine, película"
                 className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-sm text-text-primary focus:border-accent focus:outline-none"
               />
@@ -251,33 +318,45 @@ export function SceneEditorModal({
               </label>
               <input
                 value={announcement}
-                onChange={(e) => setAnnouncement(e.target.value)}
+                onChange={(e) => {
+                  setAnnouncement(e.target.value);
+                  setIsDirty(true);
+                }}
                 placeholder="Ej. Modo cine activado."
                 className="w-full rounded-xl border border-border bg-canvas px-3 py-2 text-sm text-text-primary focus:border-accent focus:outline-none"
               />
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/60 px-4 py-3">
+          <div
+            onClick={() => {
+              setEnabled((prev) => !prev);
+              setIsDirty(true);
+            }}
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/60 px-4 py-3"
+          >
             <div>
               <p className="text-sm font-medium text-text-primary">Escena habilitada</p>
               <p className="text-xs text-text-muted">
-                Permite activarla por voz y desde horarios programados (siempre podés probarla manualmente con Ejecutar).
+                Si está deshabilitada, se bloquea su ejecución desde el botón Ejecutar, voz, horarios y remoto móvil.
               </p>
             </div>
-            <input
-              type="checkbox"
+            <ToggleSwitch
               checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-              className="h-4 w-4 accent-[#10B981]"
+              onChange={(next) => {
+                setEnabled(next);
+                setIsDirty(true);
+              }}
+              size="md"
+              ariaLabel="Escena habilitada"
             />
-          </label>
+          </div>
 
           {/* Constructor de pasos */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-text-primary">
-                Pasos de la escena ({steps.length})
+                Pasos de la escena ({draftSteps.length})
               </h3>
               <div className="flex flex-wrap items-center gap-2">
                 <select
@@ -304,13 +383,13 @@ export function SceneEditorModal({
               </div>
             </div>
 
-            {steps.length === 0 ? (
+            {draftSteps.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border bg-canvas/40 p-6 text-center text-xs text-text-muted">
                 Todavía no agregaste pasos. Elegí un tipo arriba y tocá <strong>Agregar paso</strong>.
               </div>
             ) : (
               <div className="space-y-2.5">
-                {steps.map((st, idx) => {
+                {draftSteps.map((st, idx) => {
                   const isDomotics =
                     st.type === "tuya_power" || st.type === "sonoff_power" || st.type === "ha_action";
                   const domOn =
@@ -320,7 +399,7 @@ export function SceneEditorModal({
 
                   return (
                     <div
-                      key={idx}
+                      key={st.client_id}
                       className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-canvas/70 p-3"
                     >
                       <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-surface text-xs font-bold text-accent">
@@ -332,7 +411,7 @@ export function SceneEditorModal({
                           <>
                             <select
                               value={getDomoticsKey(st)}
-                              onChange={(e) => handleDomoticsDeviceChange(idx, e.target.value)}
+                              onChange={(e) => handleDomoticsDeviceChange(st.client_id, e.target.value)}
                               className="min-w-[180px] flex-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                             >
                               {domoticsDevices.length === 0 && (
@@ -346,7 +425,7 @@ export function SceneEditorModal({
                             </select>
                             <select
                               value={domOn ? "on" : "off"}
-                              onChange={(e) => handleDomoticsPowerChange(idx, e.target.value === "on")}
+                              onChange={(e) => handleDomoticsPowerChange(st.client_id, e.target.value === "on")}
                               className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                             >
                               <option value="on">Encender</option>
@@ -360,7 +439,10 @@ export function SceneEditorModal({
                             <select
                               value={String(st.params.tv_id || "")}
                               onChange={(e) =>
-                                updateStep(idx, { params: { ...st.params, tv_id: e.target.value } })
+                                updateStepById(st.client_id, (cur) => ({
+                                  ...cur,
+                                  params: { ...cur.params, tv_id: e.target.value },
+                                }))
                               }
                               className="min-w-[150px] flex-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                             >
@@ -374,7 +456,10 @@ export function SceneEditorModal({
                             <select
                               value={String(st.params.key || "POWER")}
                               onChange={(e) =>
-                                updateStep(idx, { params: { ...st.params, key: e.target.value } })
+                                updateStepById(st.client_id, (cur) => ({
+                                  ...cur,
+                                  params: { ...cur.params, key: e.target.value },
+                                }))
                               }
                               className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                             >
@@ -391,7 +476,10 @@ export function SceneEditorModal({
                           <select
                             value={String(st.params.app_id || "")}
                             onChange={(e) =>
-                              updateStep(idx, { params: { ...st.params, app_id: e.target.value } })
+                              updateStepById(st.client_id, (cur) => ({
+                                ...cur,
+                                params: { ...cur.params, app_id: e.target.value },
+                              }))
                             }
                             className="min-w-[200px] flex-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                           >
@@ -412,14 +500,13 @@ export function SceneEditorModal({
                               min={0}
                               max={100}
                               value={Number(st.params.level ?? 60)}
-                              onChange={(e) =>
-                                updateStep(idx, {
-                                  params: {
-                                    ...st.params,
-                                    level: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                                  },
-                                })
-                              }
+                              onChange={(e) => {
+                                const lvl = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                                updateStepById(st.client_id, (cur) => ({
+                                  ...cur,
+                                  params: { ...cur.params, level: lvl },
+                                }));
+                              }}
                               className="w-16 rounded-lg border border-border bg-surface px-2 py-1 text-center text-text-primary"
                             />
                             <span>%</span>
@@ -432,9 +519,10 @@ export function SceneEditorModal({
                             <select
                               value={st.params.enabled ? "on" : "off"}
                               onChange={(e) =>
-                                updateStep(idx, {
-                                  params: { ...st.params, enabled: e.target.value === "on" },
-                                })
+                                updateStepById(st.client_id, (cur) => ({
+                                  ...cur,
+                                  params: { ...cur.params, enabled: e.target.value === "on" },
+                                }))
                               }
                               className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                             >
@@ -450,7 +538,10 @@ export function SceneEditorModal({
                             <select
                               value={String(st.params.action || "play_pause")}
                               onChange={(e) =>
-                                updateStep(idx, { params: { ...st.params, action: e.target.value } })
+                                updateStepById(st.client_id, (cur) => ({
+                                  ...cur,
+                                  params: { ...cur.params, action: e.target.value },
+                                }))
                               }
                               className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
                             >
@@ -467,7 +558,10 @@ export function SceneEditorModal({
                           <input
                             value={String(st.params.text || "")}
                             onChange={(e) =>
-                              updateStep(idx, { params: { ...st.params, text: e.target.value } })
+                              updateStepById(st.client_id, (cur) => ({
+                                ...cur,
+                                params: { ...cur.params, text: e.target.value },
+                              }))
                             }
                             placeholder="Texto a decir por voz (TTS)"
                             className="min-w-[200px] flex-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text-primary"
@@ -483,11 +577,13 @@ export function SceneEditorModal({
                           min={0}
                           max={30}
                           value={st.delay_seconds}
-                          onChange={(e) =>
-                            updateStep(idx, {
-                              delay_seconds: Math.max(0, Math.min(30, Number(e.target.value) || 0)),
-                            })
-                          }
+                          onChange={(e) => {
+                            const secs = Math.max(0, Math.min(30, Number(e.target.value) || 0));
+                            updateStepById(st.client_id, (cur) => ({
+                              ...cur,
+                              delay_seconds: secs,
+                            }));
+                          }}
                           className="w-12 rounded-lg border border-border bg-surface px-1.5 py-1 text-center text-xs text-text-primary"
                         />
                         <span>s</span>
@@ -498,7 +594,7 @@ export function SceneEditorModal({
                         <button
                           type="button"
                           disabled={idx === 0}
-                          onClick={() => moveStep(idx, -1)}
+                          onClick={() => moveStepById(st.client_id, -1)}
                           title="Subir paso"
                           className="rounded-lg p-1 text-text-muted hover:bg-surface hover:text-text-primary disabled:opacity-30"
                         >
@@ -506,8 +602,8 @@ export function SceneEditorModal({
                         </button>
                         <button
                           type="button"
-                          disabled={idx === steps.length - 1}
-                          onClick={() => moveStep(idx, 1)}
+                          disabled={idx === draftSteps.length - 1}
+                          onClick={() => moveStepById(st.client_id, 1)}
                           title="Bajar paso"
                           className="rounded-lg p-1 text-text-muted hover:bg-surface hover:text-text-primary disabled:opacity-30"
                         >
@@ -515,7 +611,7 @@ export function SceneEditorModal({
                         </button>
                         <button
                           type="button"
-                          onClick={() => removeStep(idx)}
+                          onClick={() => removeStepById(st.client_id)}
                           title="Quitar paso"
                           className="rounded-lg p-1 text-text-muted hover:bg-surface hover:text-rose-400"
                         >
@@ -531,22 +627,27 @@ export function SceneEditorModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-border px-6 py-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-xl border border-border bg-canvas px-4 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
-          >
-            Cancelar
-          </button>
-          <button
-            type="button"
-            disabled={saving || !name.trim()}
-            onClick={handleSubmit}
-            className="rounded-xl bg-accent px-5 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover disabled:opacity-50"
-          >
-            {saving ? "Guardando..." : scene ? "Guardar cambios" : "Crear escena"}
-          </button>
+        <div className="flex items-center justify-between gap-2 border-t border-border px-6 py-4">
+          <span className="text-[11px] text-amber-300/90">
+            {isDirty ? "Hay cambios sin guardar" : ""}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRequestClose}
+              className="rounded-xl border border-border bg-canvas px-4 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={saving || !name.trim()}
+              onClick={handleSubmit}
+              className="rounded-xl bg-accent px-5 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover disabled:opacity-50"
+            >
+              {saving ? "Guardando..." : scene ? "Guardar cambios" : "Crear escena"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

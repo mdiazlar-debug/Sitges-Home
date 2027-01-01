@@ -33,3 +33,6 @@ androidtvremote2>=0.3.0
 astral>=3.2
 APScheduler>=3.10.0
 tzdata>=2024.1
+
+# Fase 4 - Respaldo cifrado (.sitgesbackup), OAuth 2.0 PKCE y Remoto LAN
+cryptography>=44.0.0

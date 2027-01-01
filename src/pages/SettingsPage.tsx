@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Coffee, HardDrive, Info, Monitor, Moon, Power, RefreshCw, ShieldAlert } from "lucide-react";
+import { Coffee, Info, Monitor, Moon, Power, RefreshCw, ShieldAlert } from "lucide-react";
+import { BackupAccountSection } from "../components/BackupAccountSection";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import { BRANDING } from "../config/branding";
 import type { DisplayConfig, MonitorInfo, OverlayPosition, SystemOverview } from "../types/api";
 
@@ -47,6 +49,12 @@ export function SettingsPage({
     overview?.location?.timezone ?? "America/Argentina/Buenos_Aires"
   );
   const [autostart, setAutostart] = useState<boolean>(false);
+  const [savingAutostart, setSavingAutostart] = useState<boolean>(false);
+  const [autoListen, setAutoListen] = useState<boolean>(
+    Boolean(overview?.voice?.config?.voice_auto_listen_on_start)
+  );
+  const [savingAutoListen, setSavingAutoListen] = useState<boolean>(false);
+  const [savingKeepAwake, setSavingKeepAwake] = useState<boolean>(false);
   const [savingDisplays, setSavingDisplays] = useState(false);
   const initializedDisplaysRef = useRef(false);
 
@@ -79,6 +87,71 @@ export function SettingsPage({
   }, [overview?.display_config, overview?.location, savedControl, savedTv, savedOverlay, savedPos]);
 
   useEffect(() => {
+    if (overview?.voice?.config && typeof overview.voice.config.voice_auto_listen_on_start === "boolean") {
+      setAutoListen(overview.voice.config.voice_auto_listen_on_start);
+    }
+  }, [overview?.voice?.config?.voice_auto_listen_on_start]);
+
+  useEffect(() => {
+    void import("../services/api").then(({ api }) =>
+      api
+        .getConfig()
+        .then((res) => {
+          const v = (res.config?.voice as Record<string, unknown> | undefined)?.voice_auto_listen_on_start;
+          if (typeof v === "boolean") setAutoListen(v);
+        })
+        .catch(() => {})
+    );
+  }, []);
+
+  const handleToggleAutoListen = async (next: boolean) => {
+    if (savingAutoListen) return;
+    const prev = autoListen;
+    setSavingAutoListen(true);
+    try {
+      const { api } = await import("../services/api");
+      const res = await api.updateVoiceConfig({ voice_auto_listen_on_start: next });
+      const confirmed =
+        typeof (res as { voice?: { voice_auto_listen_on_start?: boolean } })?.voice
+          ?.voice_auto_listen_on_start === "boolean"
+          ? Boolean(
+              (res as { voice?: { voice_auto_listen_on_start?: boolean } }).voice
+                ?.voice_auto_listen_on_start
+            )
+          : next;
+      setAutoListen(confirmed);
+      await onRefreshMonitors();
+      onNotice(
+        confirmed
+          ? "Guardado · Auto-escucha activada."
+          : "Guardado · Auto-escucha desactivada."
+      );
+    } catch (err) {
+      setAutoListen(prev);
+      onNotice(err instanceof Error ? err.message : "No se pudo guardar la preferencia.");
+    } finally {
+      setSavingAutoListen(false);
+    }
+  };
+
+  const handleSaveKeepAwakeSafe = async (payload: {
+    enabled: boolean;
+    keep_display_on: boolean;
+    only_when_plugged_in: boolean;
+  }) => {
+    if (savingKeepAwake) return;
+    setSavingKeepAwake(true);
+    try {
+      await onSaveKeepAwake(payload);
+      onNotice("Guardado · Preferencia de energía actualizada.");
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "No se pudo guardar Keep-Awake.");
+    } finally {
+      setSavingKeepAwake(false);
+    }
+  };
+
+  useEffect(() => {
     // Consultar estado de autostart si corre dentro de Tauri v2
     const checkAutostart = async () => {
       try {
@@ -93,21 +166,30 @@ export function SettingsPage({
     checkAutostart();
   }, []);
 
-  const handleToggleAutostart = async () => {
-    const next = !autostart;
+  const handleToggleAutostart = async (next: boolean) => {
+    if (savingAutostart) return;
+    const prev = autostart;
+    setSavingAutostart(true);
     try {
       if ("__TAURI_INTERNALS__" in window) {
         const mod = await import("@tauri-apps/plugin-autostart");
         if (next) await mod.enable();
         else await mod.disable();
         setAutostart(next);
-        onNotice(next ? "Autoarranque con Windows activado." : "Autoarranque desactivado.");
+        onNotice(
+          next
+            ? "Guardado · Autoarranque con Windows activado."
+            : "Guardado · Autoarranque desactivado."
+        );
       } else {
         setAutostart(next);
         onNotice("El autoarranque nativo se aplica al ejecutar la app de escritorio Tauri.");
       }
     } catch (err) {
+      setAutostart(prev);
       onNotice(err instanceof Error ? err.message : "No se pudo cambiar el autoarranque.");
+    } finally {
+      setSavingAutostart(false);
     }
   };
 
@@ -303,28 +385,46 @@ export function SettingsPage({
         </div>
 
         <div className="mt-4 space-y-3">
-          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-4 py-3">
+          <div
+            onClick={() =>
+              void handleSaveKeepAwakeSafe({
+                enabled: !Boolean(ka?.enabled),
+                keep_display_on: Boolean(ka?.keep_display_on),
+                only_when_plugged_in: Boolean(ka?.only_when_plugged_in ?? true),
+              })
+            }
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3"
+          >
             <div>
               <p className="text-sm font-medium text-text-primary">Mantener PC despierta</p>
               <p className="text-xs text-text-muted">
                 Evita que el equipo entre en suspensión mientras usás el centro de control.
               </p>
             </div>
-            <input
-              type="checkbox"
+            <ToggleSwitch
               checked={Boolean(ka?.enabled)}
-              onChange={(e) =>
-                onSaveKeepAwake({
-                  enabled: e.target.checked,
+              disabled={savingKeepAwake}
+              onChange={(next) =>
+                void handleSaveKeepAwakeSafe({
+                  enabled: next,
                   keep_display_on: Boolean(ka?.keep_display_on),
                   only_when_plugged_in: Boolean(ka?.only_when_plugged_in ?? true),
                 })
               }
-              className="h-5 w-5 accent-[#10B981]"
+              ariaLabel="Mantener PC despierta"
             />
-          </label>
+          </div>
 
-          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-4 py-3">
+          <div
+            onClick={() =>
+              void handleSaveKeepAwakeSafe({
+                enabled: Boolean(ka?.enabled),
+                keep_display_on: !Boolean(ka?.keep_display_on),
+                only_when_plugged_in: Boolean(ka?.only_when_plugged_in ?? true),
+              })
+            }
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3"
+          >
             <div>
               <p className="text-sm font-medium text-text-primary">
                 Mantener pantalla encendida
@@ -333,21 +433,30 @@ export function SettingsPage({
                 Evita que se apague la pantalla o la salida HDMI hacia la TV.
               </p>
             </div>
-            <input
-              type="checkbox"
+            <ToggleSwitch
               checked={Boolean(ka?.keep_display_on)}
-              onChange={(e) =>
-                onSaveKeepAwake({
+              disabled={savingKeepAwake}
+              onChange={(next) =>
+                void handleSaveKeepAwakeSafe({
                   enabled: Boolean(ka?.enabled),
-                  keep_display_on: e.target.checked,
+                  keep_display_on: next,
                   only_when_plugged_in: Boolean(ka?.only_when_plugged_in ?? true),
                 })
               }
-              className="h-5 w-5 accent-[#0EA5E9]"
+              ariaLabel="Mantener pantalla encendida"
             />
-          </label>
+          </div>
 
-          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-canvas/70 px-4 py-3">
+          <div
+            onClick={() =>
+              void handleSaveKeepAwakeSafe({
+                enabled: Boolean(ka?.enabled),
+                keep_display_on: Boolean(ka?.keep_display_on),
+                only_when_plugged_in: !Boolean(ka?.only_when_plugged_in ?? true),
+              })
+            }
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3"
+          >
             <div>
               <p className="text-sm font-medium text-text-primary">
                 Solo mientras esté enchufada a la corriente
@@ -361,19 +470,19 @@ export function SettingsPage({
                 .
               </p>
             </div>
-            <input
-              type="checkbox"
+            <ToggleSwitch
               checked={Boolean(ka?.only_when_plugged_in ?? true)}
-              onChange={(e) =>
-                onSaveKeepAwake({
+              disabled={savingKeepAwake}
+              onChange={(next) =>
+                void handleSaveKeepAwakeSafe({
                   enabled: Boolean(ka?.enabled),
                   keep_display_on: Boolean(ka?.keep_display_on),
-                  only_when_plugged_in: e.target.checked,
+                  only_when_plugged_in: next,
                 })
               }
-              className="h-5 w-5 accent-[#0EA5E9]"
+              ariaLabel="Solo mientras esté enchufada a la corriente"
             />
-          </label>
+          </div>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
@@ -461,49 +570,45 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* Sistema, Autoarranque y Respaldo */}
-      <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <div className="rounded-2xl border border-border bg-surface p-5">
-          <div className="flex items-center gap-2 text-base font-semibold text-text-primary">
-            <Power className="h-4 w-4 text-accent" />
-            <span>Inicio con Windows</span>
-          </div>
-          <p className="mt-1 text-xs text-text-muted">
-            Iniciá {BRANDING.appName} automáticamente en la bandeja del sistema al encender la PC.
-          </p>
-          <div className="mt-4 flex items-center justify-between rounded-xl border border-border bg-canvas/70 px-4 py-3">
-            <span className="text-sm text-text-primary">Autoarranque con Windows</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autostart}
-              onClick={handleToggleAutostart}
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition ${
-                autostart ? "bg-active" : "bg-surface ring-1 ring-border"
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
-                  autostart ? "translate-x-6" : "translate-x-1"
-                }`}
-              />
-            </button>
-          </div>
+      {/* Inicio con Windows */}
+      <section className="rounded-2xl border border-border bg-surface p-5">
+        <div className="flex items-center gap-2 text-base font-semibold text-text-primary">
+          <Power className="h-4 w-4 text-accent" />
+          <span>Inicio con Windows</span>
+        </div>
+        <p className="mt-1 text-xs text-text-muted">
+          Iniciá {BRANDING.appName} automáticamente en la bandeja del sistema al encender la PC.
+        </p>
+        <div className="mt-4 flex items-center justify-between rounded-xl border border-border bg-canvas/70 px-4 py-3">
+          <span className="text-sm text-text-primary">Autoarranque con Windows</span>
+          <ToggleSwitch
+            checked={autostart}
+            disabled={savingAutostart}
+            onChange={(next) => void handleToggleAutostart(next)}
+            ariaLabel="Autoarranque con Windows"
+          />
         </div>
 
-        <div className="rounded-2xl border border-border bg-surface p-5">
-          <div className="flex items-center gap-2 text-base font-semibold text-text-primary">
-            <HardDrive className="h-4 w-4 text-accent" />
-            <span>Cuenta y Respaldo (Modo Invitado)</span>
+        <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3">
+          <div>
+            <p className="text-sm font-medium text-text-primary">
+              Iniciar escucha de voz automáticamente al abrir Sitges Home
+            </p>
+            <p className="text-xs text-text-muted">
+              Activa la detección de la palabra de activación apenas inicia la app.
+            </p>
           </div>
-          <p className="mt-1 text-xs leading-relaxed text-text-secondary">
-            {BRANDING.appName} funciona completo sin cuenta. En Fase 4 podrás exportar respaldos{" "}
-            <code>{BRANDING.backupExtension}</code> o conectar Google Drive (
-            <code>{BRANDING.driveBackupFolder}</code>) de forma opcional. Iniciar sesión en Google
-            es solo para respaldo y no reemplaza tu API Key de Gemini.
-          </p>
+          <ToggleSwitch
+            checked={autoListen}
+            disabled={savingAutoListen}
+            onChange={(next) => void handleToggleAutoListen(next)}
+            ariaLabel="Iniciar escucha de voz automáticamente al abrir Sitges Home"
+          />
         </div>
       </section>
+
+      {/* Respaldo cifrado (.sitgesbackup) y Cuenta Google Drive (opcional) */}
+      <BackupAccountSection onNotice={onNotice} onRefreshGlobal={onRefreshMonitors} />
 
       {/* Información de la aplicación */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface/70 px-5 py-4 text-xs text-text-muted">

@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Home,
   Lightbulb,
   Pencil,
@@ -16,6 +17,7 @@ import {
   QrCode,
   Radar,
   RefreshCw,
+  Sliders,
   Trash2,
   Tv,
   Upload,
@@ -23,14 +25,17 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { AdvancedDeviceConfigModal } from "../components/AdvancedDeviceConfigModal";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import { api } from "../services/api";
+import type { AdvancedDevice } from "../types/api";
 
 interface DomoticsPageProps {
   onNotice: (message: string) => void;
   onRefreshGlobal: () => Promise<void>;
 }
 
-type DomTab = "devices" | "tv" | "wol" | "ha";
+type DomTab = "devices" | "tv" | "others" | "wol" | "ha";
 
 export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
   const [tab, setTab] = useState<DomTab>("devices");
@@ -72,6 +77,12 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
     favorite: true,
   });
 
+  // Otros dispositivos (avanzados)
+  const [advancedDevices, setAdvancedDevices] = useState<AdvancedDevice[]>([]);
+  const [loadingAdvanced, setLoadingAdvanced] = useState(false);
+  const [configuringDevice, setConfiguringDevice] = useState<AdvancedDevice | null>(null);
+  const [savingPinKey, setSavingPinKey] = useState<string | null>(null);
+
   // Android TV
   const [tvs, setTvs] = useState<Array<Record<string, unknown>>>([]);
   const [tvForm, setTvForm] = useState({ name: "TV Living", ip: "", mac: "", aliases: "tele, televisor" });
@@ -90,18 +101,20 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [tRes, sRes, tvRes, wRes, slRes] = await Promise.all([
+      const [tRes, sRes, tvRes, wRes, slRes, advRes] = await Promise.all([
         api.listTuyaDevices().catch(() => ({ devices: [] })),
         api.listSonoffDevices().catch(() => ({ devices: [] })),
         api.listAndroidTvs().catch(() => ({ tvs: [] })),
         api.listWolDevices().catch(() => ({ devices: [] })),
         api.smartlifeStatus().catch(() => null),
+        api.listAdvancedDevices(false, false).catch(() => ({ devices: [] })),
       ]);
       setTuyaDevices(tRes.devices);
       setSonoffDevices(sRes.devices);
       setTvs(tvRes.tvs);
       setWolDevices(wRes.devices);
       setSlStatus(slRes);
+      setAdvancedDevices(advRes.devices);
     } catch {
       // ignore
     }
@@ -179,6 +192,7 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
         {[
           { id: "devices" as DomTab, label: "Dispositivos (Smart Life / Sonoff)", icon: Lightbulb },
           { id: "tv" as DomTab, label: "Smart TV (Android TV / TCL)", icon: Tv },
+          { id: "others" as DomTab, label: "Otros dispositivos", icon: Cpu },
           { id: "wol" as DomTab, label: "Wake-on-LAN", icon: Power },
           { id: "ha" as DomTab, label: "Home Assistant (Opcional)", icon: Home },
         ].map((t) => {
@@ -377,19 +391,25 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
                 {tuyaDevices.map((d) => {
                   const id = String(d.id);
                   const isCloud = d.control_mode === "smartlife_cloud";
-                  const supportsPower = d.supports_power !== false;
+                  const isVacuum =
+                    String(d.category || "").toLowerCase() === "sd" ||
+                    String(d.device_type || "").toLowerCase() === "vacuum" ||
+                    Boolean(d.is_vacuum);
+                  const supportsPower = !isVacuum && d.supports_power !== false;
                   const isOn = typeof d.is_on === "boolean" ? d.is_on : null;
                   const online = typeof d.online === "boolean" ? d.online : null;
 
-                  const stateBadge = !supportsPower
-                    ? { text: "IR / Sensor", cls: "bg-surface text-text-muted" }
-                    : online === false
-                      ? { text: "Offline", cls: "bg-surface text-text-muted" }
-                      : isOn === true
-                        ? { text: "Encendido", cls: "bg-active/20 text-active" }
-                        : isOn === false
-                          ? { text: "Apagado", cls: "bg-rose-500/15 text-rose-300" }
-                          : { text: "Sin estado", cls: "bg-surface text-text-muted" };
+                  const stateBadge = isVacuum
+                    ? { text: "Aspiradora Robot", cls: "bg-accent/20 text-accent" }
+                    : !supportsPower
+                      ? { text: "IR / Sensor", cls: "bg-surface text-text-muted" }
+                      : online === false
+                        ? { text: "Offline", cls: "bg-surface text-text-muted" }
+                        : isOn === true
+                          ? { text: "Encendido", cls: "bg-active/20 text-active" }
+                          : isOn === false
+                            ? { text: "Apagado", cls: "bg-rose-500/15 text-rose-300" }
+                            : { text: "Sin estado", cls: "bg-surface text-text-muted" };
 
                   return (
                     <div key={id} className="flex items-center justify-between gap-2 rounded-xl border border-border bg-canvas/70 p-4">
@@ -651,15 +671,18 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-text-secondary">
-                      <input
-                        type="checkbox"
+                    <div
+                      onClick={() => setTuyaForm((prev) => ({ ...prev, favorite: !prev.favorite }))}
+                      className="flex cursor-pointer items-center gap-2.5 text-xs text-text-secondary"
+                    >
+                      <ToggleSwitch
                         checked={tuyaForm.favorite}
-                        onChange={(e) => setTuyaForm({ ...tuyaForm, favorite: e.target.checked })}
-                        className="accent-[#0EA5E9]"
+                        onChange={(next) => setTuyaForm((prev) => ({ ...prev, favorite: next }))}
+                        size="sm"
+                        ariaLabel="Mostrar en Domótica rápida"
                       />
                       <span>Mostrar en Domótica rápida (Inicio)</span>
-                    </label>
+                    </div>
                     <div className="flex items-center gap-2">
                       {editingTuyaId && (
                         <button
@@ -1226,6 +1249,169 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
           )}
         </section>
       )}
+      {/* TAB OTROS DISPOSITIVOS (controles más allá de ON/OFF + configurador + pin a Inicio / Remoto) */}
+      {tab === "others" && (
+        <section className="space-y-4 rounded-2xl border border-border bg-surface p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Cpu className="h-5 w-5 text-accent" />
+                <h2 className="text-lg font-semibold text-text-primary">Otros dispositivos</h2>
+              </div>
+              <p className="mt-1 text-xs text-text-muted">
+                Equipos con funciones más allá de prender y apagar (aspiradoras robot, sensores, controles IR, enchufes con medición, etc.). Elegí qué acciones mostrar y cuáles fijar en Inicio o en el Remoto móvil.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={loadingAdvanced}
+              onClick={async () => {
+                setLoadingAdvanced(true);
+                try {
+                  const res = await api.listAdvancedDevices(true, false);
+                  setAdvancedDevices(res.devices);
+                  onNotice(`Detectados ${res.devices.length} dispositivo(s) avanzado(s).`);
+                } catch (err) {
+                  onNotice(err instanceof Error ? err.message : "No se pudieron actualizar los dispositivos.");
+                } finally {
+                  setLoadingAdvanced(false);
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-xl border border-border bg-canvas px-3.5 py-2 text-xs font-medium text-text-secondary transition hover:border-accent/60 hover:text-text-primary disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingAdvanced ? "animate-spin" : ""}`} />
+              <span>Actualizar desde Smart Life</span>
+            </button>
+          </div>
+
+          {advancedDevices.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-border bg-canvas/50 px-6 py-10 text-center">
+              <p className="text-sm font-medium text-text-secondary">
+                No se encontraron dispositivos con acciones avanzadas
+              </p>
+              <p className="mt-1 text-xs text-text-muted">
+                Vinculá tu cuenta Smart Life y presioná &ldquo;Actualizar desde Smart Life&rdquo; para detectar equipos con funciones adicionales.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {advancedDevices.map((dev) => {
+                const enabledCount = (dev.actions || []).filter((a) => a.enabled).length;
+                const fnNames = Object.keys(dev.functions || {});
+                const dashKey = `${dev.id}:dashboard`;
+                const remKey = `${dev.id}:remote`;
+
+                const handlePinToggle = async (
+                  field: "show_on_dashboard" | "show_on_remote",
+                  next: boolean
+                ) => {
+                  const lockKey = field === "show_on_dashboard" ? dashKey : remKey;
+                  if (savingPinKey === lockKey) return;
+                  setSavingPinKey(lockKey);
+                  try {
+                    const res = await api.saveAdvancedDeviceConfig(dev.id, { [field]: next });
+                    setAdvancedDevices((prev) =>
+                      prev.map((item) => (item.id === dev.id ? res.device : item))
+                    );
+                    const where = field === "show_on_dashboard" ? "Inicio" : "Remoto móvil";
+                    onNotice(
+                      next
+                        ? `Guardado · Visible en ${where}.`
+                        : `Guardado · Oculto en ${where}.`
+                    );
+                  } catch (err) {
+                    onNotice(err instanceof Error ? err.message : "No se pudo guardar la preferencia.");
+                  } finally {
+                    setSavingPinKey(null);
+                  }
+                };
+
+                return (
+                  <div
+                    key={dev.id}
+                    className="flex flex-col justify-between gap-4 rounded-2xl border border-border bg-canvas/70 p-5"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <h3 className="text-base font-semibold text-text-primary">
+                            {dev.display_name || dev.name}
+                          </h3>
+                          <span className="rounded-md bg-accent/15 px-2 py-0.5 text-[10px] font-semibold text-accent">
+                            {dev.category_label}
+                          </span>
+                        </div>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                            dev.online === false
+                              ? "bg-surface text-text-muted"
+                              : "bg-active/20 text-active"
+                          }`}
+                        >
+                          {dev.status_label}
+                        </span>
+                      </div>
+
+                      <p className="text-xs text-text-muted">
+                        {fnNames.length > 0
+                          ? `Funciones detectadas (${fnNames.length}): ${fnNames.slice(0, 6).join(", ")}${fnNames.length > 6 ? "…" : ""}`
+                          : "Dispositivo de solo lectura (métricas/sensores)."}
+                      </p>
+                      <p className="text-[11px] text-text-secondary">
+                        Controles/métricas habilitados: <strong>{enabledCount}</strong>
+                      </p>
+                    </div>
+
+                    <div className="space-y-2.5 border-t border-border/70 pt-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-text-secondary">Mostrar en Inicio</span>
+                        <ToggleSwitch
+                          size="sm"
+                          checked={dev.show_on_dashboard}
+                          disabled={savingPinKey === dashKey}
+                          onChange={(next) => void handlePinToggle("show_on_dashboard", next)}
+                          ariaLabel={`Mostrar ${dev.display_name} en Inicio`}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-text-secondary">Mostrar en Remoto móvil</span>
+                        <ToggleSwitch
+                          size="sm"
+                          checked={dev.show_on_remote}
+                          disabled={savingPinKey === remKey}
+                          onChange={(next) => void handlePinToggle("show_on_remote", next)}
+                          ariaLabel={`Mostrar ${dev.display_name} en Remoto móvil`}
+                        />
+                      </div>
+
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setConfiguringDevice(dev)}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs font-semibold text-text-primary transition hover:border-accent/60 hover:text-accent"
+                        >
+                          <Sliders className="h-3.5 w-3.5" />
+                          <span>Configurar acciones</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      <AdvancedDeviceConfigModal
+        device={configuringDevice}
+        onClose={() => setConfiguringDevice(null)}
+        onSaved={(updated) => {
+          setAdvancedDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+        }}
+        onNotice={onNotice}
+      />
     </div>
   );
 }

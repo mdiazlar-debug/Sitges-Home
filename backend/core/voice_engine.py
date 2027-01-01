@@ -651,6 +651,8 @@ class VoiceEngine:
         emit_overlay: bool = True,
         overlay_state: str = "speaking",
         transcript: str | None = None,
+        tts_source: str = "voice_reply",
+        overlay_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         voice_cfg = config_manager.get_section("voice")
         feedback_mode = voice_cfg.get("feedback_mode", "spoken")
@@ -671,13 +673,16 @@ class VoiceEngine:
         self._tts_started_at = time.monotonic()
         self._is_speaking = True
         print(
-            f"[tts-start] barge_in_enabled={bool(voice_cfg.get('barge_in_enabled', False))} | "
+            f"[tts-start] source={tts_source} | barge_in_enabled={bool(voice_cfg.get('barge_in_enabled', False))} | "
             f"wake_word={voice_cfg.get('wake_word', 'sitges')!r} | "
             f"aliases={voice_cfg.get('wake_word_aliases', [])} | sample_rate=16000",
             flush=True,
         )
         if emit_overlay:
-            self._set_state(overlay_state, {"transcript": transcript, "response": text, "speaking": True})
+            ov_payload: dict[str, Any] = {"transcript": transcript, "response": text, "speaking": True}
+            if overlay_meta:
+                ov_payload.update(overlay_meta)
+            self._set_state(overlay_state, ov_payload)
 
         tmp_path = Path(tempfile.gettempdir()) / f"sitges_tts_{int(time.time() * 1000)}.mp3"
         try:
@@ -848,14 +853,16 @@ class VoiceEngine:
             "abrí, abre, poné, pon, bajá, baja, subí, sube, pausá, pausa, "
             "prendé, prende, apagá, apaga, activá, activa, silenciá, temporizador, volumen"
         )
-        dynamic_terms: list[str] = []
+        voice_cfg = config_manager.get_section("voice")
+        vocab_hints = [str(t).strip() for t in (voice_cfg.get("whisper_vocab_hints") or []) if str(t).strip()]
+        dynamic_terms: list[str] = list(vocab_hints)
         if self._prompt_context_provider is not None:
             try:
-                dynamic_terms = self._prompt_context_provider()
+                dynamic_terms.extend(self._prompt_context_provider())
             except Exception:
-                dynamic_terms = []
+                pass
         # Fallback mínimo desde launcher si aún no se registró proveedor
-        if not dynamic_terms:
+        if len(dynamic_terms) == len(vocab_hints):
             try:
                 from backend.fixtures.launcher.fixture import _load_apps
 
@@ -864,11 +871,11 @@ class VoiceEngine:
                     dynamic_terms.extend(app.get("aliases", []))
             except Exception:
                 pass
-        unique_terms = list(dict.fromkeys(t.strip() for t in dynamic_terms if t and t.strip()))[:40]
+        unique_terms = list(dict.fromkeys(t.strip() for t in dynamic_terms if t and t.strip()))[:50]
         hotwords = ", ".join(unique_terms)
         prompt = f"Comandos de voz en español rioplatense: {base_verbs}."
         if hotwords:
-            prompt += f" Nombres y dispositivos: {hotwords}."
+            prompt += f" Nombres, lugares y dispositivos: {hotwords}."
         return (prompt, hotwords)
 
     def _try_groq_cloud_stt(self, pcm_bytes: bytes) -> tuple[str, int] | None:
@@ -1249,7 +1256,18 @@ class VoiceEngine:
             _drain_queue()
             return False
 
-        phrases = self._build_grammar_phrases(voice_cfg)
+        all_phrases = self._build_grammar_phrases(voice_cfg)
+        # Durante barge-in (TTS hablando) filtrar alias demasiado cortos o con fragmentos de 1-2 letras (ej. 'trim se')
+        # para evitar auto-cortes falsos por eco de los parlantes.
+        strict_phrases = [
+            p
+            for p in all_phrases
+            if len(p.replace(" ", "")) >= 5 and all(len(tok) >= 3 for tok in p.split())
+        ]
+        phrases = strict_phrases if strict_phrases else all_phrases[:1]
+        sensitivity_floor = float(voice_cfg.get("mic_sensitivity_floor", 45.0))
+        barge_in_min_rms = max(140.0, sensitivity_floor * 3.0)
+
         bi_rec = recognizer
         if bi_rec is None:
             vosk_model = self._ensure_vosk_model()
@@ -1278,6 +1296,13 @@ class VoiceEngine:
                 cooldown_cleared = True
                 bi_rec.Reset()
                 matcher.clear()
+
+            # Filtrar eco suave de parlantes exigiendo RMS más alto durante TTS
+            if len(chunk) >= 2:
+                samples = memoryview(chunk).cast("h")
+                chunk_rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
+                if chunk_rms < barge_in_min_rms:
+                    continue
 
             if bi_rec.AcceptWaveform(chunk):
                 raw_txt = json.loads(bi_rec.Result()).get("text", "")
@@ -1440,6 +1465,10 @@ class VoiceEngine:
                 flush=True,
             )
             spoken = result.get("spoken_response") or result.get("response") or ""
+            overlay_meta: dict[str, Any] = {}
+            for k in ("source_layer", "provider_id", "provider_label", "accent_color"):
+                if k in result and result[k] is not None:
+                    overlay_meta[k] = result[k]
 
             def _drain_queue() -> None:
                 while not audio_q.empty():
@@ -1463,6 +1492,7 @@ class VoiceEngine:
                             emit_overlay=True,
                             overlay_state=ov_state,
                             transcript=transcript,
+                            overlay_meta=overlay_meta,
                         )
                     ),
                     daemon=True,
@@ -1480,6 +1510,7 @@ class VoiceEngine:
                         "speaking": bool(spoken),
                         "requires_confirmation": True,
                         "confirmation_action": result.get("confirmation_action"),
+                        **overlay_meta,
                     },
                 )
                 if spoken:
@@ -1493,6 +1524,7 @@ class VoiceEngine:
                                 "speaking": False,
                                 "requires_confirmation": True,
                                 "confirmation_action": result.get("confirmation_action"),
+                                **overlay_meta,
                             },
                         )
             elif not result.get("ok"):
@@ -1504,6 +1536,7 @@ class VoiceEngine:
                         "response": err_text,
                         "speaking": bool(spoken),
                         "terminal": not bool(spoken),
+                        **overlay_meta,
                     },
                 )
                 if spoken:
@@ -1516,6 +1549,7 @@ class VoiceEngine:
                             "response": err_text,
                             "speaking": False,
                             "terminal": True,
+                            **overlay_meta,
                         },
                     )
             else:
@@ -1529,6 +1563,7 @@ class VoiceEngine:
                             "response": spoken or "Listo.",
                             "speaking": False,
                             "terminal": True,
+                            **overlay_meta,
                         },
                     )
 
@@ -1537,6 +1572,20 @@ class VoiceEngine:
                 self._capture_busy.release()
                 try:
                     return self._capture_and_process_command(audio_q, source="wake_barge_in")
+                finally:
+                    self._capture_busy.acquire()
+
+            # Modo conversación continua (desactivado por defecto: 1 orden -> 1 respuesta -> reposo)
+            if (
+                bool(voice_cfg.get("voice_follow_up_after_reply", False))
+                and result.get("ok")
+                and not result.get("requires_confirmation")
+                and not self._tts_cancel_event.is_set()
+            ):
+                _drain_queue()
+                self._capture_busy.release()
+                try:
+                    return self._capture_and_process_command(audio_q, source="follow_up")
                 finally:
                     self._capture_busy.acquire()
 

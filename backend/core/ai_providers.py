@@ -59,14 +59,71 @@ CLOUD_PROVIDERS = (
 )
 
 VOICE_SYSTEM_PROMPT = (
-    "Sos Sitges Home, un asistente doméstico de escritorio en español. "
-    "Respondé de forma clara, directa y natural en 2 a 4 oraciones pensadas para leerse en voz alta, "
-    "sin markdown complejo ni listas largas salvo que el usuario lo pida."
+    "Tu nombre es Sitges Home, un asistente doméstico de escritorio, pero NO asumas que el usuario está en Sitges, España. "
+    "Respondé en español rioplatense, de forma clara, breve y directa en 2 a 4 oraciones pensadas para leerse en voz alta, "
+    "sin markdown complejo, sin listas largas salvo que el usuario lo pida, y SIN cerrar con frases como "
+    "'¿Puedo ayudarte con algo más?' ni preguntas de relleno."
 )
+
+
+def build_voice_system_prompt() -> str:
+    """Construye el system prompt de Capa 2 inyectando la ubicación real configurada (sin asumir Sitges, España)."""
+    loc = config_manager.get_section("location")
+    parts = [VOICE_SYSTEM_PROMPT]
+    lat = loc.get("latitude")
+    lon = loc.get("longitude")
+    tz = str(loc.get("timezone") or "").strip()
+    city = str(loc.get("city_name") or "").strip()
+    loc_bits: list[str] = []
+    if city:
+        loc_bits.append(f"ciudad: {city}")
+    if lat is not None and lon is not None:
+        loc_bits.append(f"coordenadas: {lat}, {lon}")
+    if tz:
+        loc_bits.append(f"zona horaria: {tz}")
+    if loc_bits:
+        parts.append(f"Ubicación real configurada del usuario: {', '.join(loc_bits)}.")
+    return " ".join(parts)
 
 # Backoff escalonado para 429 sin tiempo explícito: 60 s -> 5 min -> 15 min -> 1 h
 QUOTA_BACKOFF_STEPS_SECONDS = (60, 300, 900, 3600)
 NO_CREDIT_COOLDOWN_SECONDS = 6 * 3600  # 6 horas o hasta reactivación manual
+
+HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+DEFAULT_OVERLAY_COLOR_LAYER1 = "#10B981"
+
+DEFAULT_PROVIDER_OVERLAY_COLORS: dict[str, str] = {
+    "gemini": "#3B82F6",
+    "groq": "#F97316",
+    "openrouter": "#8B5CF6",
+    "mistral": "#F59E0B",
+    "openai": "#14B8A6",
+    "xai_grok": "#94A3B8",
+    "xai": "#94A3B8",
+    "ollama": "#6366F1",
+    "openai_compatible": "#EC4899",
+}
+
+PROVIDER_SHORT_LABELS: dict[str, str] = {
+    "gemini": "Gemini",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
+    "mistral": "Mistral",
+    "openai": "OpenAI",
+    "xai_grok": "Grok",
+    "ollama": "Ollama",
+    "openai_compatible": "IA Compatible",
+}
+
+
+def validate_hex_color(value: Any, default: str) -> str:
+    """Valida estrictamente ^#[0-9A-Fa-f]{6}$; si falta o es inválido, devuelve el color por defecto."""
+    if isinstance(value, str):
+        s = value.strip()
+        if HEX_COLOR_RE.fullmatch(s):
+            return s.upper()
+    return default.upper()
+
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -787,6 +844,32 @@ class AIProviderManager:
             "fallback_tts_notice": bool(ai_cfg.get("fallback_tts_notice", True)),
         }
 
+    def get_layer1_overlay_color(self) -> str:
+        ai_cfg = config_manager.get_section("ai")
+        return validate_hex_color(ai_cfg.get("overlay_color_layer1"), DEFAULT_OVERLAY_COLOR_LAYER1)
+
+    def set_layer1_overlay_color(self, color: str) -> str:
+        s = str(color or "").strip()
+        if not HEX_COLOR_RE.fullmatch(s):
+            raise ValueError("Color inválido. Usá formato hexadecimal #RRGGBB.")
+        clean = s.upper()
+        config_manager.update_section("ai", {"overlay_color_layer1": clean})
+        return clean
+
+    def get_provider_overlay_color(self, provider_id: str | None) -> str:
+        if not provider_id:
+            return self.get_layer1_overlay_color()
+        pid = "xai_grok" if provider_id == "xai" else provider_id
+        default_col = DEFAULT_PROVIDER_OVERLAY_COLORS.get(pid, "#0EA5E9")
+        ai_cfg = config_manager.get_section("ai")
+        entry = (ai_cfg.get("providers") or {}).get(pid, {})
+        return validate_hex_color(entry.get("overlay_color"), default_col)
+
+    def get_provider_short_label(self, provider_id: str | None) -> str:
+        if not provider_id:
+            return "IA"
+        return PROVIDER_SHORT_LABELS.get(provider_id, provider_id)
+
     def list_providers(self) -> dict[str, Any]:
         ai_cfg = config_manager.get_section("ai")
         providers_cfg = ai_cfg.get("providers", {})
@@ -799,6 +882,7 @@ class AIProviderManager:
             rt = self._get_state_row(pid)
             cached, updated_at = self._get_cached_models(pid)
             models_list = cached if cached else list(FALLBACK_MODELS.get(pid, []))
+            default_color = DEFAULT_PROVIDER_OVERLAY_COLORS.get(pid, "#0EA5E9")
             items.append(
                 {
                     "id": pid,
@@ -807,6 +891,8 @@ class AIProviderManager:
                     "model": entry.get("model", ""),
                     "base_url": entry.get("base_url", ""),
                     "default_base_url": DEFAULT_BASE_URLS.get(pid, ""),
+                    "overlay_color": validate_hex_color(entry.get("overlay_color"), default_color),
+                    "default_overlay_color": default_color,
                     "aliases": list(entry.get("aliases", [])),
                     "requires_key": bool(entry.get("requires_key", True)),
                     "key_url": entry.get("key_url", ""),
@@ -825,6 +911,8 @@ class AIProviderManager:
 
         return {
             "default_provider": ai_cfg.get("default_provider", "gemini"),
+            "overlay_color_layer1": self.get_layer1_overlay_color(),
+            "default_overlay_color_layer1": DEFAULT_OVERLAY_COLOR_LAYER1,
             "auto_fallback": bool(ai_cfg.get("auto_fallback", True)),
             "fallback_tts_notice": bool(ai_cfg.get("fallback_tts_notice", True)),
             "priority_order": order,
@@ -858,8 +946,13 @@ class AIProviderManager:
     def update_provider(self, provider_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         if provider_id not in VALID_PROVIDERS:
             raise ValueError(f"Proveedor desconocido: {provider_id}")
-        allowed = {"enabled", "model", "base_url", "aliases"}
+        allowed = {"enabled", "model", "base_url", "aliases", "overlay_color"}
         safe_updates = {k: v for k, v in updates.items() if k in allowed}
+        if "overlay_color" in safe_updates:
+            raw_col = str(safe_updates["overlay_color"] or "").strip()
+            if not HEX_COLOR_RE.fullmatch(raw_col):
+                raise ValueError("Color inválido. Usá formato hexadecimal #RRGGBB.")
+            safe_updates["overlay_color"] = raw_col.upper()
         config_manager.update_section("ai", {"providers": {provider_id: safe_updates}})
         return self.get_provider(provider_id) or {}
 
@@ -913,10 +1006,11 @@ class AIProviderManager:
         self,
         provider_id: str,
         prompt: str,
-        system_prompt: str = VOICE_SYSTEM_PROMPT,
+        system_prompt: str | None = None,
         tools: list[Callable[..., Any]] | None = None,
         model_override: str | None = None,
     ) -> dict[str, Any]:
+        effective_system_prompt = system_prompt if system_prompt is not None else build_voice_system_prompt()
         provider = self.get_provider(provider_id)
         if provider is None:
             return {"ok": False, "provider": provider_id, "error": f"Proveedor desconocido: {provider_id}"}
@@ -937,16 +1031,16 @@ class AIProviderManager:
 
         try:
             if provider_id == "gemini":
-                res = self._query_gemini(api_key, model_name, prompt, system_prompt, tools)
+                res = self._query_gemini(api_key, model_name, prompt, effective_system_prompt, tools)
             elif provider_id == "ollama":
-                res = self._query_ollama(provider["base_url"], model_name, prompt, system_prompt, tools)
+                res = self._query_ollama(provider["base_url"], model_name, prompt, effective_system_prompt, tools)
             else:
                 res = self._query_openai_compatible(
                     api_key=api_key or "not-needed",
                     base_url=provider["base_url"] or None,
                     model=model_name,
                     prompt=prompt,
-                    system_prompt=system_prompt,
+                    system_prompt=effective_system_prompt,
                     tools=tools,
                 )
 
@@ -988,9 +1082,10 @@ class AIProviderManager:
         self,
         prompt: str,
         preferred_provider: str | None = None,
-        system_prompt: str = VOICE_SYSTEM_PROMPT,
+        system_prompt: str | None = None,
         tools: list[Callable[..., Any]] | None = None,
     ) -> dict[str, Any]:
+        effective_system_prompt = system_prompt if system_prompt is not None else build_voice_system_prompt()
         """Consulta siguiendo la cadena de prioridad (nube -> free -> local Ollama).
         Ante 429/402/cuota marca cooldown_until, emite aviso breve y salta al siguiente proveedor disponible.
         """
@@ -1001,7 +1096,7 @@ class AIProviderManager:
 
         # Si el usuario eligió Ollama directamente o el fallback está desactivado, consulta directa
         if not auto_fallback or primary_id == "ollama":
-            return self.query(primary_id, prompt, system_prompt=system_prompt, tools=tools)
+            return self.query(primary_id, prompt, system_prompt=effective_system_prompt, tools=tools)
 
         # Armar cadena de candidatos en la nube respetando priority_order
         ordered_ids: list[str] = []
@@ -1031,7 +1126,7 @@ class AIProviderManager:
         last_error: dict[str, Any] | None = None
 
         for idx, cand in enumerate(candidates):
-            res = self.query(cand["id"], prompt, system_prompt=system_prompt, tools=tools)
+            res = self.query(cand["id"], prompt, system_prompt=effective_system_prompt, tools=tools)
             if res.get("ok"):
                 if res.get("reactivated_notice"):
                     notices.append(res["reactivated_notice"])
@@ -1075,7 +1170,7 @@ class AIProviderManager:
             local_res = self.query(
                 "ollama",
                 prompt,
-                system_prompt=system_prompt,
+                system_prompt=effective_system_prompt,
                 tools=tools,
                 model_override=chosen_model,
             )

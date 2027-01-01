@@ -3,27 +3,34 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import sys
 import time
 import webbrowser
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from backend.core.ai_providers import ai_provider_manager
+from backend.core.backup import export_backup_bytes, import_backup_bytes
 from backend.core.branding import BRANDING, get_branding_dict
 from backend.core.config import config_manager
 from backend.core.fixture_loader import fixture_loader
+from backend.core.google_auth import google_auth_manager
+from backend.core.mobile_remote import remote_manager
 from backend.core.model_manager import model_manager
 from backend.core.os_adapter import os_adapter
 from backend.core.router import LAYER1_REFERENCE, _collect_all_domotics_candidates, hybrid_router
 from backend.core.scheduler import automation_manager, compute_sun_times
 from backend.core.voice_engine import voice_engine
+from backend.core.weather import network_info_service, weather_service
 
 START_TIME = time.monotonic()
 
@@ -65,6 +72,31 @@ class ConnectionManager:
 ws_manager = ConnectionManager()
 
 
+def maybe_start_voice_on_boot() -> dict[str, Any]:
+    """Inicia la escucha de voz al arrancar si voice_auto_listen_on_start está activado (nunca bloquea el inicio)."""
+    voice_cfg = config_manager.get_section("voice")
+    if not bool(voice_cfg.get("voice_auto_listen_on_start", False)):
+        return {"attempted": False, "started": False, "warning": None}
+    if model_manager.get_vosk_model_path() is None:
+        warn = "Auto-escucha al abrir omitida: falta descargar el modelo Vosk español."
+        print(f"[voice-boot] {warn}", flush=True)
+        config_manager.log_event("warning", "voice", warn)
+        return {"attempted": True, "started": False, "warning": warn}
+    try:
+        res = voice_engine.start_listening()
+        if not res.get("ok"):
+            warn = f"Auto-escucha al abrir no pudo iniciar: {res.get('error') or 'error desconocido'}"
+            print(f"[voice-boot] {warn}", flush=True)
+            config_manager.log_event("warning", "voice", warn)
+            return {"attempted": True, "started": False, "warning": warn}
+        return {"attempted": True, "started": True, "warning": None}
+    except Exception as exc:
+        warn = f"Auto-escucha al abrir falló (micrófono/audio): {exc}"
+        print(f"[voice-boot] {warn}", flush=True)
+        config_manager.log_event("warning", "voice", warn)
+        return {"attempted": True, "started": False, "warning": warn}
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ws_manager.set_loop(asyncio.get_running_loop())
@@ -97,7 +129,9 @@ async def lifespan(_app: FastAPI):
     )
     automation_manager.set_callbacks(
         event_callback=lambda ev, payload: ws_manager.broadcast_threadsafe(ev, payload),
-        tts_callback=lambda text: asyncio.run(voice_engine.speak_async(text, emit_overlay=False)),
+        tts_callback=lambda text, source="scene": asyncio.run(
+            voice_engine.speak_async(text, emit_overlay=False, tts_source=source)
+        ),
     )
     automation_manager.start()
 
@@ -112,16 +146,16 @@ async def lifespan(_app: FastAPI):
 
     # Conectar avisos de fallback / reactivación / sugerencia Ollama al canal WebSocket
     ai_provider_manager.set_notice_callback(lambda payload: ws_manager.broadcast_threadsafe("ai_notice", payload))
+    google_auth_manager.set_event_callback(lambda payload: ws_manager.broadcast_threadsafe("auth_updated", payload))
 
-    # Si la escucha continua estaba habilitada y el modelo Vosk está instalado, iniciar automáticamente
-    voice_cfg = config_manager.get_section("voice")
-    if voice_cfg.get("enabled") and model_manager.get_vosk_model_path() is not None:
-        voice_engine.start_listening()
+    # Si voice_auto_listen_on_start está habilitado, iniciar la escucha sin bloquear el arranque
+    maybe_start_voice_on_boot()
 
     config_manager.log_event("info", "main", f"{BRANDING.app_name} backend iniciado")
     try:
         yield
     finally:
+        remote_manager.stop()
         automation_manager.stop()
         voice_engine.stop_listening()
         # Garantizar que al cerrar la app se restaure el estado normal de suspensión del SO
@@ -211,6 +245,10 @@ class FallbackSettingsRequest(BaseModel):
     fallback_tts_notice: bool | None = None
 
 
+class OverlayColorRequest(BaseModel):
+    color: str = Field(..., min_length=7, max_length=7)
+
+
 # =============================================================================
 # Core & System endpoints (Phase 1)
 # =============================================================================
@@ -254,6 +292,7 @@ def patch_config_section(section: str, updates: dict[str, Any]) -> dict[str, Any
         raise HTTPException(status_code=400, detail=f"Sección de configuración no editable: {section}")
     updated = config_manager.update_section(section, updates)
     if section == "location":
+        weather_service.invalidate_cache()
         automation_manager.sync_all_jobs()
     return {"section": section, "value": updated}
 
@@ -303,6 +342,11 @@ def open_external_url(payload: OpenUrlRequest) -> dict[str, Any]:
         return {"ok": False, "url": raw_url, "error": err}
 
 
+@app.get("/api/system/weather")
+async def get_system_weather(refresh: bool = False) -> dict[str, Any]:
+    return await asyncio.to_thread(weather_service.get_weather, refresh)
+
+
 @app.get("/api/system/overview")
 def get_system_overview() -> dict[str, Any]:
     monitors = [m.to_dict() for m in os_adapter.get_monitors()]
@@ -339,6 +383,7 @@ def get_system_overview() -> dict[str, Any]:
         "media_session": os_adapter.get_media_session(),
         "location": config_manager.get_section("location"),
         "solar": automation_manager.get_local_sun_times(),
+        "network": network_info_service.get_network_info(),
         "domotics_favorites": favorites,
         "scenes_quick": quick_scenes,
         "active_timers": active_timers,
@@ -393,6 +438,9 @@ def get_microphones() -> dict[str, Any]:
 async def update_voice_config(updates: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "enabled",
+        "voice_auto_listen_on_start",
+        "voice_follow_up_after_reply",
+        "whisper_vocab_hints",
         "wake_word",
         "wake_word_aliases",
         "wake_debug_log",
@@ -518,11 +566,16 @@ async def test_router(payload: RouterTestRequest) -> dict[str, Any]:
         await ws_manager.broadcast(
             "voice_state",
             {
-                "state": "confirm_pending" if result.get("requires_confirmation") else voice_engine.get_status()["state"],
+                "state": "confirm_pending" if result.get("requires_confirmation") else "response",
                 "transcript": payload.text,
                 "response": result.get("response", ""),
                 "requires_confirmation": bool(result.get("requires_confirmation")),
                 "confirmation_action": result.get("confirmation_action"),
+                "source_layer": result.get("source_layer"),
+                "provider_id": result.get("provider_id"),
+                "provider_label": result.get("provider_label"),
+                "accent_color": result.get("accent_color"),
+                "terminal": not bool(result.get("requires_confirmation")),
             },
         )
     return result
@@ -628,6 +681,14 @@ def set_ai_fallback_settings(payload: FallbackSettingsRequest) -> dict[str, Any]
     )
 
 
+@app.put("/api/ai/overlay-color/layer1")
+def set_layer1_overlay_color(payload: OverlayColorRequest) -> dict[str, Any]:
+    try:
+        return {"overlay_color_layer1": ai_provider_manager.set_layer1_overlay_color(payload.color)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/ai/ollama/status")
 async def get_ollama_status() -> dict[str, Any]:
     return await asyncio.to_thread(ai_provider_manager.check_ollama_status)
@@ -657,6 +718,8 @@ class SchedulePayload(BaseModel):
     action_type: str = "scene"  # scene | device
     action_payload: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
+    retry_on_offline: bool = False
+    retry_window_minutes: int = Field(default=120, ge=5, le=720)
 
 
 class TimerCreatePayload(BaseModel):
@@ -696,7 +759,10 @@ def delete_scene(scene_id: str) -> dict[str, Any]:
 
 @app.post("/api/scenes/{scene_id}/run")
 async def run_scene(scene_id: str) -> dict[str, Any]:
-    return await asyncio.to_thread(automation_manager.run_scene, scene_id)
+    res = await asyncio.to_thread(automation_manager.run_scene, scene_id, "manual")
+    if res.get("disabled"):
+        raise HTTPException(status_code=409, detail=res.get("error") or "La escena está deshabilitada.")
+    return res
 
 
 @app.get("/api/schedules")
@@ -771,6 +837,249 @@ def delete_stopwatch_log(log_id: str) -> dict[str, Any]:
     if not automation_manager.delete_stopwatch_log(log_id):
         raise HTTPException(status_code=404, detail="Registro de cronómetro no encontrado.")
     return {"deleted": log_id}
+
+
+class VacuumCommandPayload(BaseModel):
+    code: str = Field(..., min_length=1, max_length=64)
+    value: Any
+
+
+@app.get("/api/domotics/vacuums")
+async def list_domotics_vacuums(refresh: bool = False) -> dict[str, Any]:
+    from backend.fixtures.tuya_lan.fixture import list_vacuums
+
+    vacuums = await asyncio.to_thread(list_vacuums, refresh)
+    return {"vacuums": vacuums}
+
+
+@app.post("/api/domotics/vacuums/{device_id}/command")
+async def send_domotics_vacuum_command(device_id: str, payload: VacuumCommandPayload) -> dict[str, Any]:
+    from backend.fixtures.tuya_lan.fixture import send_vacuum_command
+
+    return await asyncio.to_thread(send_vacuum_command, device_id, payload.code.strip(), payload.value)
+
+
+class AdvancedDeviceConfigPayload(BaseModel):
+    display_name: str | None = Field(default=None, max_length=80)
+    actions: list[dict[str, Any]] | None = None
+    show_on_dashboard: bool | None = None
+    show_on_remote: bool | None = None
+
+
+class AdvancedDeviceActionPayload(BaseModel):
+    code: str = Field(..., min_length=1, max_length=64)
+    value: Any
+
+
+@app.get("/api/domotics/advanced-devices")
+async def list_advanced_devices(
+    refresh: bool = False,
+    only_dashboard: bool = False,
+    only_remote: bool = False,
+) -> dict[str, Any]:
+    from backend.core.advanced_devices import advanced_device_manager
+
+    devices = await asyncio.to_thread(
+        advanced_device_manager.list_devices, refresh, only_dashboard, only_remote
+    )
+    return {"devices": devices}
+
+
+@app.put("/api/domotics/advanced-devices/{device_id}/config")
+async def update_advanced_device_config(
+    device_id: str,
+    payload: AdvancedDeviceConfigPayload,
+) -> dict[str, Any]:
+    from backend.core.advanced_devices import advanced_device_manager
+
+    data = payload.model_dump(exclude_none=True)
+    device = await asyncio.to_thread(advanced_device_manager.save_config, device_id, data)
+    return {"ok": True, "device": device}
+
+
+@app.post("/api/domotics/advanced-devices/{device_id}/action")
+async def execute_advanced_device_action(
+    device_id: str,
+    payload: AdvancedDeviceActionPayload,
+) -> dict[str, Any]:
+    from backend.core.advanced_devices import advanced_device_manager
+
+    return await asyncio.to_thread(
+        advanced_device_manager.execute_action, device_id, payload.code.strip(), payload.value
+    )
+
+
+# =============================================================================
+# Phase 4: Encrypted Backup (.sitgesbackup), Optional Google OAuth/Drive, LAN Mobile Remote
+# =============================================================================
+
+
+class BackupExportPayload(BaseModel):
+    password: str = Field(..., min_length=8, max_length=256)
+    include_secrets: bool = False
+
+
+class BackupImportPayload(BaseModel):
+    password: str = Field(..., min_length=1, max_length=256)
+    data_base64: str = Field(..., min_length=16)
+    restore_secrets: bool = True
+
+
+class GoogleClientConfigPayload(BaseModel):
+    raw_json: str = Field(..., min_length=10)
+
+
+class DriveRestorePayload(BaseModel):
+    file_id: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class RemoteStartPayload(BaseModel):
+    port: int | None = None
+    selected_ip: str | None = None
+
+
+class RemoteIpPayload(BaseModel):
+    ip: str = Field(..., min_length=4, max_length=64)
+
+
+@app.post("/api/backup/export")
+async def export_backup(payload: BackupExportPayload) -> Response:
+    try:
+        raw_bytes, _meta = await asyncio.to_thread(
+            export_backup_bytes, payload.password, payload.include_secrets
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"{BRANDING.app_slug}_{ts}{BRANDING.backup_extension}"
+    return Response(
+        content=raw_bytes,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/backup/import")
+async def import_backup(payload: BackupImportPayload) -> dict[str, Any]:
+    try:
+        raw_bytes = base64.b64decode(payload.data_base64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Archivo de respaldo codificado de forma inválida.") from exc
+    try:
+        return await asyncio.to_thread(
+            import_backup_bytes, raw_bytes, payload.password, None, payload.restore_secrets
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/auth/google/status")
+def google_auth_status() -> dict[str, Any]:
+    return google_auth_manager.get_status()
+
+
+@app.post("/api/auth/google/client-config")
+def google_save_client_config(payload: GoogleClientConfigPayload) -> dict[str, Any]:
+    try:
+        return google_auth_manager.save_client_config(payload.raw_json)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/auth/google/client-config")
+def google_delete_client_config() -> dict[str, Any]:
+    return google_auth_manager.remove_client_config()
+
+
+@app.post("/api/auth/google/login")
+def google_start_login() -> dict[str, Any]:
+    return google_auth_manager.start_oauth_login(open_browser=True)
+
+
+@app.post("/api/auth/google/logout")
+def google_logout() -> dict[str, Any]:
+    return google_auth_manager.logout()
+
+
+@app.get("/api/auth/google/drive/backups")
+async def google_list_backups() -> dict[str, Any]:
+    try:
+        files = await asyncio.to_thread(google_auth_manager.list_drive_backups)
+        return {"ok": True, "files": files}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/auth/google/drive/upload")
+async def google_upload_backup(payload: BackupExportPayload) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(
+            google_auth_manager.upload_backup_to_drive, payload.password, payload.include_secrets
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/auth/google/drive/restore")
+async def google_restore_backup(payload: DriveRestorePayload) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(
+            google_auth_manager.restore_backup_from_drive, payload.file_id, payload.password
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/auth/google/drive/backups/{file_id}")
+async def google_delete_backup(file_id: str) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(google_auth_manager.delete_drive_backup, file_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/remote/status")
+def get_remote_status() -> dict[str, Any]:
+    return remote_manager.get_status()
+
+
+@app.post("/api/remote/start")
+async def start_remote_server(payload: RemoteStartPayload | None = None) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        remote_manager.start,
+        payload.port if payload else None,
+        payload.selected_ip if payload else None,
+    )
+
+
+@app.post("/api/remote/stop")
+async def stop_remote_server() -> dict[str, Any]:
+    return await asyncio.to_thread(remote_manager.stop)
+
+
+@app.post("/api/remote/ip")
+def set_remote_ip(payload: RemoteIpPayload) -> dict[str, Any]:
+    return remote_manager.set_selected_ip(payload.ip)
+
+
+@app.post("/api/remote/pin/regenerate")
+def regenerate_remote_pin() -> dict[str, Any]:
+    remote_manager.regenerate_pin()
+    return remote_manager.get_status()
+
+
+@app.delete("/api/remote/sessions/{session_id}")
+def revoke_remote_session(session_id: str) -> dict[str, Any]:
+    if not remote_manager.revoke_session(session_id):
+        raise HTTPException(status_code=404, detail="Sesión no encontrada.")
+    return {"revoked": session_id, "status": remote_manager.get_status()}
+
+
+@app.delete("/api/remote/sessions")
+def revoke_all_remote_sessions() -> dict[str, Any]:
+    count = remote_manager.revoke_all_sessions()
+    return {"revoked_count": count, "status": remote_manager.get_status()}
 
 
 # =============================================================================

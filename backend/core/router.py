@@ -9,12 +9,13 @@ import time
 from difflib import SequenceMatcher
 from typing import Any, Callable
 
-from backend.core.ai_providers import ai_provider_manager
+from backend.core.ai_providers import ai_provider_manager, build_voice_system_prompt
 from backend.core.config import config_manager
 from backend.core.fixture_loader import fixture_loader
 from backend.core.os_adapter import os_adapter
 from backend.core.scheduler import automation_manager
 from backend.core.voice_engine import normalize_spanish
+from backend.core.weather import weather_service
 
 logger = logging.getLogger("sitges_home.router")
 
@@ -343,6 +344,22 @@ class HybridRouter:
             "spoken_response": "Apagando la computadora.",
         }
 
+    def _attach_overlay_branding(self, result: dict[str, Any]) -> dict[str, Any]:
+        layer = result.get("layer")
+        if layer == "layer1":
+            result["source_layer"] = "layer1"
+            result["provider_id"] = None
+            result["provider_label"] = "Capa 1 · Local"
+            result["accent_color"] = ai_provider_manager.get_layer1_overlay_color()
+        elif layer in ("layer2", "explicit_ai"):
+            actual_pid = result.get("provider_id")
+            short_name = ai_provider_manager.get_provider_short_label(actual_pid)
+            used_fb = bool(result.get("used_fallback"))
+            result["source_layer"] = "layer2"
+            result["provider_label"] = f"{short_name} · Respaldo" if used_fb else short_name
+            result["accent_color"] = ai_provider_manager.get_provider_overlay_color(actual_pid)
+        return result
+
     def route(self, text: str, simulate: bool = False) -> dict[str, Any]:
         raw = text.strip()
         norm = _strip_wake_prefix(normalize_spanish(raw))
@@ -352,33 +369,33 @@ class HybridRouter:
         # 0. Si hay confirmación de apagado pendiente
         if self.has_pending_shutdown():
             if re.search(r"\b(si|confirmo|confirmar|hacelo|hazlo|dale|apagala|apaga)\b", norm):
-                return self.confirm_shutdown(True, simulate=simulate)
+                return self._attach_overlay_branding(self.confirm_shutdown(True, simulate=simulate))
             if re.search(r"\b(no|cancela|cancelar|dejalo|parar|mejor no)\b", norm):
-                return self.confirm_shutdown(False, simulate=simulate)
+                return self._attach_overlay_branding(self.confirm_shutdown(False, simulate=simulate))
 
         # 1. Ruteo explícito a IA por prefijo configurable ("consultá a gemini ...")
         explicit = self._match_explicit_ai(raw, norm, simulate=simulate)
         if explicit is not None:
             explicit["clean_text"] = norm
-            return explicit
+            return self._attach_overlay_branding(explicit)
 
         # 2. Capa 1 local (0 tokens)
         local = self._match_layer1(raw, norm, simulate=simulate)
         if local is not None:
             local["clean_text"] = norm
-            return local
+            return self._attach_overlay_branding(local)
 
         # 3. Hooks adicionales
         for matcher in self._custom_local_matchers:
             matched = matcher(norm, simulate)
             if matched is not None:
                 matched["clean_text"] = norm
-                return matched
+                return self._attach_overlay_branding(matched)
 
         # 4. Capa 2: IA predeterminada con Function Calling
         layer2 = self._route_layer2(raw, simulate=simulate)
         layer2["clean_text"] = norm
-        return layer2
+        return self._attach_overlay_branding(layer2)
 
     def _match_explicit_ai(self, raw: str, norm: str, simulate: bool) -> dict[str, Any] | None:
         ai_info = ai_provider_manager.list_providers()
@@ -496,6 +513,57 @@ class HybridRouter:
                 "response": SHUTDOWN_CONFIRMATION_MESSAGE,
                 "spoken_response": SHUTDOWN_CONFIRMATION_MESSAGE,
             }
+
+        # --- 1.5 Aspiradora robot (categoría Tuya sd) ---
+        if re.search(r"\b(aspiradora|gadnic|robot)\b", norm):
+            try:
+                from backend.fixtures.tuya_lan.fixture import execute_vacuum_action, list_vacuums
+
+                vacuums = list_vacuums(refresh=False)
+            except Exception:
+                vacuums = []
+
+            if vacuums:
+                vac_name = vacuums[0]["name"]
+                vac_action: str | None = None
+                vac_msg = ""
+                if re.search(r"\b(carga|cargar|base|volve|volver|volvela|mandala|manda)\b", norm) and re.search(
+                    r"\b(carga|cargar|base)\b", norm
+                ):
+                    vac_action = "charge"
+                    vac_msg = f"Mandando a cargar a {vac_name}."
+                elif re.search(r"\b(busca|buscar|buscala|donde esta|ubicacion|encontra)\b", norm):
+                    vac_action = "seek"
+                    vac_msg = f"Haciendo sonar a {vac_name} para ubicarla."
+                elif re.search(r"\b(pausa|pausar|pausala|frena|frenar|detene|detener|para|parar)\b", norm):
+                    vac_action = "pause"
+                    vac_msg = f"Pausando {vac_name}."
+                elif re.search(r"\b(limpia|limpiar|pone|poner|encende|encender|prende|prender|inicia|iniciar|arranca)\b", norm):
+                    vac_action = "start"
+                    vac_msg = f"Poniendo a limpiar {vac_name}."
+
+                if vac_action:
+                    if simulate:
+                        return {
+                            "ok": True,
+                            "layer": "layer1",
+                            "intent": f"vacuum_{vac_action}",
+                            "simulated": True,
+                            "response": vac_msg,
+                            "spoken_response": vac_msg,
+                        }
+                    res = execute_vacuum_action(vac_action, vacuums[0]["id"])
+                    ok = bool(res.get("ok"))
+                    text = vac_msg if ok else (res.get("error") or f"No pude controlar {vac_name}.")
+                    return {
+                        "ok": ok,
+                        "layer": "layer1",
+                        "intent": f"vacuum_{vac_action}",
+                        "simulated": False,
+                        "response": text,
+                        "spoken_response": text,
+                        "result": res,
+                    }
 
         # --- 2. Temporizadores (cancelar, temporizador simple, apagar dispositivo en N min) ---
         if re.search(r"\b(cancela|cancelar|borra|borrar|detene|deten)\b.*\btemporizador", norm):
@@ -818,7 +886,21 @@ class HybridRouter:
             threshold=0.78 if scene_m else 0.88,
         )
         if matched_scene is not None:
-            res = {"simulated": True, "scene": matched_scene["name"]} if simulate else automation_manager.run_scene(matched_scene["id"])
+            if not matched_scene.get("enabled", True):
+                msg = f"La escena '{matched_scene['name']}' está deshabilitada. Habilitala primero para ejecutarla."
+                return {
+                    "ok": False,
+                    "layer": "layer1",
+                    "intent": "run_scene_disabled",
+                    "disabled": True,
+                    "best_match": scene_label,
+                    "match_score": scene_score,
+                    "params": {"scene_id": matched_scene["id"], "scene_name": matched_scene["name"]},
+                    "simulated": simulate,
+                    "response": msg,
+                    "spoken_response": f"La escena {matched_scene['name']} está deshabilitada.",
+                }
+            res = {"simulated": True, "scene": matched_scene["name"]} if simulate else automation_manager.run_scene(matched_scene["id"], source="voice")
             return {
                 "ok": True,
                 "layer": "layer1",
@@ -974,7 +1056,19 @@ class HybridRouter:
             }
 
         tools = fixture_loader.get_active_tools()
-        res = ai_provider_manager.query_with_fallback(prompt=raw, preferred_provider=default_id, tools=tools)
+        sys_prompt = build_voice_system_prompt()
+        norm_q = normalize_spanish(raw)
+        if re.search(r"\b(clima|tiempo|temperatura|lluvia|llover|llueve|pronostico|grados|calor|frio|viento)\b", norm_q):
+            w_ctx = weather_service.build_voice_weather_context()
+            if w_ctx:
+                sys_prompt = f"{sys_prompt}\n{w_ctx}"
+
+        res = ai_provider_manager.query_with_fallback(
+            prompt=raw,
+            preferred_provider=default_id,
+            system_prompt=sys_prompt,
+            tools=tools,
+        )
         notices = list(res.get("fallback_notices") or [])
         body_text = res.get("text") or res.get("error") or "No pude procesar esa consulta."
         spoken_text = body_text

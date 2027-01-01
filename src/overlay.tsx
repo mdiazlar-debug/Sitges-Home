@@ -15,6 +15,10 @@ interface OverlayPayload {
   terminal?: boolean;
   auto_hide_seconds?: number;
   overlay_test?: boolean;
+  source_layer?: "layer1" | "layer2";
+  provider_id?: string | null;
+  provider_label?: string | null;
+  accent_color?: string | null;
 }
 
 const STATE_LABELS: Record<string, string> = {
@@ -33,6 +37,8 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 const HIDDEN_STATES = new Set(["idle", "model_missing", "listening", "muted"]);
+const NEUTRAL_STATES = new Set(["wake_detected", "recording", "transcribing", "thinking"]);
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 
 function VoiceOverlayApp() {
   const [data, setData] = useState<OverlayPayload>({
@@ -73,6 +79,7 @@ function VoiceOverlayApp() {
           return;
         }
 
+        const isNeutral = NEUTRAL_STATES.has(nextState);
         setData({
           state: nextState,
           transcript: p.transcript,
@@ -83,6 +90,10 @@ function VoiceOverlayApp() {
           terminal: Boolean(p.terminal),
           auto_hide_seconds: p.auto_hide_seconds,
           overlay_test: Boolean(p.overlay_test),
+          source_layer: isNeutral ? undefined : p.source_layer,
+          provider_id: isNeutral ? undefined : p.provider_id,
+          provider_label: isNeutral ? undefined : p.provider_label,
+          accent_color: isNeutral ? undefined : p.accent_color,
         });
 
         // Auto-ocultado garantizado en estados terminales (cuando ya no está hablando)
@@ -109,10 +120,39 @@ function VoiceOverlayApp() {
   const isConfirm = data.state === "confirm_pending" || data.requires_confirmation;
   const isError = data.state === "error";
   const isResponse = data.state === "response";
+  const isNeutral = NEUTRAL_STATES.has(data.state);
+
+  const validAccent =
+    !isNeutral && data.accent_color && HEX_COLOR_RE.test(data.accent_color)
+      ? data.accent_color
+      : null;
+
+  // Color activo: neutro cian en escucha/procesando, ámbar en confirmación/error sin acento, o color dinámico del origen
+  const activeColor = isConfirm
+    ? "#F59E0B"
+    : validAccent
+      ? validAccent
+      : isError
+        ? "#F59E0B"
+        : isResponse || data.state === "speaking"
+          ? "#10B981"
+          : "#0EA5E9";
+
+  const showSourceBadge = !isNeutral && Boolean(data.provider_label);
 
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-transparent p-4">
-      <div className="relative w-full rounded-2xl border border-[#1E293B] bg-[#0F172A]/95 px-5 py-4 shadow-[0_12px_32px_rgba(0,0,0,0.55)] backdrop-blur-md">
+      <div
+        className="relative w-full rounded-2xl border px-5 py-4 backdrop-blur-md transition-colors duration-200"
+        style={{
+          backgroundColor: "#0F172AF2",
+          backgroundImage: validAccent
+            ? `linear-gradient(135deg, ${activeColor}1A 0%, rgba(15,23,42,0.96) 65%)`
+            : undefined,
+          borderColor: `${activeColor}80`,
+          boxShadow: `0 12px 32px rgba(0,0,0,0.55), 0 0 22px ${activeColor}2E`,
+        }}
+      >
         <button
           type="button"
           onClick={() => void hideSelf()}
@@ -124,19 +164,17 @@ function VoiceOverlayApp() {
 
         <div className="flex items-center gap-3.5 pr-6">
           <div
-            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-              isConfirm || isError
-                ? "bg-amber-500/20 text-amber-400"
-                : data.state === "speaking" || isResponse
-                  ? "bg-[#10B981]/20 text-[#10B981]"
-                  : "bg-[#0EA5E9]/20 text-[#0EA5E9]"
-            }`}
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors"
+            style={{
+              backgroundColor: `${activeColor}26`,
+              color: activeColor,
+            }}
           >
             {isConfirm || isError ? (
               <AlertTriangle className="h-5 w-5" />
             ) : isResponse ? (
               <CheckCircle2 className="h-5 w-5" />
-            ) : data.state === "speaking" ? (
+            ) : data.state === "speaking" || data.speaking ? (
               <Volume2 className="h-5 w-5 animate-pulse" />
             ) : data.state === "thinking" || data.state === "transcribing" ? (
               <Sparkles className="h-5 w-5 animate-spin" />
@@ -146,17 +184,30 @@ function VoiceOverlayApp() {
           </div>
 
           <div className="min-w-0 flex-1">
-            <p
-              className={`text-xs font-semibold uppercase tracking-wider ${
-                isConfirm || isError
-                  ? "text-amber-400"
-                  : isResponse || data.state === "speaking"
-                    ? "text-[#10B981]"
-                    : "text-[#0EA5E9]"
-              }`}
-            >
-              Sitges Home · {STATE_LABELS[data.state] || data.state}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p
+                className="text-xs font-semibold uppercase tracking-wider"
+                style={{ color: activeColor }}
+              >
+                Sitges Home · {STATE_LABELS[data.state] || data.state}
+              </p>
+              {showSourceBadge && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: `${activeColor}24`,
+                    color: activeColor,
+                    border: `1px solid ${activeColor}55`,
+                  }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: activeColor }}
+                  />
+                  <span>{data.provider_label}</span>
+                </span>
+              )}
+            </div>
             {data.transcript && (
               <p className="mt-0.5 truncate text-xs text-slate-400">
                 &ldquo;{data.transcript}&rdquo;

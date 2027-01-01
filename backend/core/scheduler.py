@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from astral import LocationInfo
 from astral.sun import sun
 
@@ -92,10 +93,18 @@ class AutomationManager:
     def set_callbacks(
         self,
         event_callback: Callable[[str, dict[str, Any]], None],
-        tts_callback: Callable[[str], None],
+        tts_callback: Callable[..., None],
     ) -> None:
         self._event_callback = event_callback
         self._tts_callback = tts_callback
+
+    def _speak_tts(self, text: str, source: str = "scene") -> None:
+        if not text or not self._tts_callback:
+            return
+        try:
+            self._tts_callback(text, source)
+        except TypeError:
+            self._tts_callback(text)
 
     def _emit(self, event: str, payload: dict[str, Any]) -> None:
         if self._event_callback:
@@ -139,8 +148,29 @@ class AutomationManager:
                     action_type TEXT NOT NULL,
                     action_payload_json TEXT NOT NULL DEFAULT '{}',
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    retry_on_offline INTEGER NOT NULL DEFAULT 0,
+                    retry_window_minutes INTEGER NOT NULL DEFAULT 120,
                     last_run_at TEXT,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            # Migración suave para DBs existentes
+            for col_sql in (
+                "ALTER TABLE schedules ADD COLUMN retry_on_offline INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE schedules ADD COLUMN retry_window_minutes INTEGER NOT NULL DEFAULT 120",
+            ):
+                try:
+                    conn.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_schedule_retries (
+                    schedule_id TEXT PRIMARY KEY,
+                    target_time TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -209,6 +239,7 @@ class AutomationManager:
                 self._scheduler.start()
                 self._started = True
             self.sync_all_jobs()
+            self.check_missed_schedules_on_startup()
 
     def stop(self) -> None:
         with self._lock:
@@ -265,8 +296,8 @@ class AutomationManager:
                 return os_adapter.send_media_key(str(params.get("action", "play_pause")))
             if stype == "tts":
                 text = str(params.get("text", "")).strip()
-                if text and self._tts_callback:
-                    self._tts_callback(text)
+                if text:
+                    self._speak_tts(text, source="scene_step")
                 return {"ok": True, "tts": text}
             return {"ok": False, "error": f"Tipo de paso desconocido: {stype}"}
         except Exception as exc:
@@ -353,22 +384,48 @@ class AutomationManager:
             conn.commit()
             return cur.rowcount > 0
 
-    def run_scene(self, scene_id: str) -> dict[str, Any]:
+    def run_scene(self, scene_id: str, source: str = "manual") -> dict[str, Any]:
         scene = self.get_scene(scene_id)
         if scene is None:
             return {"ok": False, "error": "Escena no encontrada."}
+        if not scene.get("enabled", True):
+            msg = "La escena está deshabilitada. Habilitala primero para ejecutarla."
+            if source == "schedule":
+                print(
+                    f"[scheduler] escena omitida por estar deshabilitada: {scene['name']} ({scene_id})",
+                    flush=True,
+                )
+                logger.info("[scheduler] escena omitida por estar deshabilitada: %s (%s)", scene["name"], scene_id)
+            return {"ok": False, "disabled": True, "scene": scene["name"], "error": msg}
         results: list[dict[str, Any]] = []
+        spoken_step_texts: set[str] = set()
         for step in scene.get("steps", []):
             delay = float(step.get("delay_seconds", 0) or 0)
             if delay > 0:
                 time.sleep(min(delay, 30.0))
+            if step.get("type") == "tts":
+                st_txt = str((step.get("params") or {}).get("text", "")).strip()
+                if st_txt:
+                    spoken_step_texts.add(st_txt.lower())
             results.append(self.execute_step(step))
         announcement = str(scene.get("announcement", "")).strip()
-        if announcement and self._tts_callback:
-            self._tts_callback(announcement)
+        # Una sola fuente de verdad para TTS: cuando se dispara por voz (router/voice_engine),
+        # NO hablar aquí para evitar doble locución; voice_engine lo leerá una única vez con el overlay.
+        if (
+            source != "voice"
+            and announcement
+            and announcement.lower() not in spoken_step_texts
+        ):
+            self._speak_tts(announcement, source=source)
         config_manager.log_event("info", "scenes", f"Escena ejecutada: '{scene['name']}'")
         self._emit("scene_executed", {"scene_id": scene_id, "name": scene["name"]})
-        return {"ok": True, "scene": scene["name"], "steps_executed": len(results), "results": results}
+        return {
+            "ok": True,
+            "scene": scene["name"],
+            "announcement": announcement,
+            "steps_executed": len(results),
+            "results": results,
+        }
 
     # =========================================================================
     # Schedules CRUD + APScheduler Sync + Solar
@@ -386,6 +443,8 @@ class AutomationManager:
             "action_type": row["action_type"],
             "action_payload": json.loads(row["action_payload_json"] or "{}"),
             "enabled": bool(row["enabled"]),
+            "retry_on_offline": bool(row["retry_on_offline"]) if "retry_on_offline" in row.keys() else False,
+            "retry_window_minutes": int(row["retry_window_minutes"] or 120) if "retry_window_minutes" in row.keys() else 120,
             "last_run_at": row["last_run_at"],
             "next_run_at": next_run,
         }
@@ -405,8 +464,8 @@ class AutomationManager:
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO schedules (id, name, trigger_type, time_hhmm, offset_minutes, days_json, action_type, action_payload_json, enabled)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO schedules (id, name, trigger_type, time_hhmm, offset_minutes, days_json, action_type, action_payload_json, enabled, retry_on_offline, retry_window_minutes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sched_id,
@@ -418,6 +477,8 @@ class AutomationManager:
                     payload.get("action_type", "scene"),
                     json.dumps(payload.get("action_payload", {}), ensure_ascii=False),
                     1 if payload.get("enabled", True) else 0,
+                    1 if payload.get("retry_on_offline", False) else 0,
+                    max(5, min(720, int(payload.get("retry_window_minutes", 120) or 120))),
                 ),
             )
             conn.commit()
@@ -433,7 +494,7 @@ class AutomationManager:
             conn.execute(
                 """
                 UPDATE schedules
-                SET name=?, trigger_type=?, time_hhmm=?, offset_minutes=?, days_json=?, action_type=?, action_payload_json=?, enabled=?
+                SET name=?, trigger_type=?, time_hhmm=?, offset_minutes=?, days_json=?, action_type=?, action_payload_json=?, enabled=?, retry_on_offline=?, retry_window_minutes=?
                 WHERE id=?
                 """,
                 (
@@ -445,6 +506,8 @@ class AutomationManager:
                     merged["action_type"],
                     json.dumps(merged.get("action_payload", {}), ensure_ascii=False),
                     1 if merged.get("enabled", True) else 0,
+                    1 if merged.get("retry_on_offline", False) else 0,
+                    max(5, min(720, int(merged.get("retry_window_minutes", 120) or 120))),
                     sched_id,
                 ),
             )
@@ -454,27 +517,191 @@ class AutomationManager:
 
     def delete_schedule(self, sched_id: str) -> bool:
         with self._conn() as conn:
+            conn.execute("DELETE FROM pending_schedule_retries WHERE schedule_id = ?", (sched_id,))
             cur = conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
             conn.commit()
         self.sync_all_jobs()
         return cur.rowcount > 0
 
-    def run_schedule_now(self, sched_id: str) -> dict[str, Any]:
+    def _has_step_failure(self, res: dict[str, Any]) -> bool:
+        if not res.get("ok") and not res.get("disabled"):
+            return True
+        step_results = res.get("results")
+        if isinstance(step_results, list):
+            return any(isinstance(r, dict) and not r.get("ok") for r in step_results)
+        return False
+
+    def _clear_pending_retry(self, sched_id: str) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM pending_schedule_retries WHERE schedule_id = ?", (sched_id,))
+            conn.commit()
+
+    def _upsert_pending_retry(
+        self,
+        sched_id: str,
+        target_dt: datetime,
+        window_minutes: int,
+    ) -> None:
+        expires_dt = target_dt + timedelta(minutes=max(5, int(window_minutes or 120)))
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT attempts FROM pending_schedule_retries WHERE schedule_id = ?",
+                (sched_id,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE pending_schedule_retries SET attempts = attempts + 1 WHERE schedule_id = ?",
+                    (sched_id,),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO pending_schedule_retries (schedule_id, target_time, expires_at, attempts)
+                    VALUES (?, ?, ?, 1)
+                    """,
+                    (
+                        sched_id,
+                        target_dt.isoformat(timespec="seconds"),
+                        expires_dt.isoformat(timespec="seconds"),
+                    ),
+                )
+            conn.commit()
+
+    def list_pending_retries(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT schedule_id, target_time, expires_at, attempts FROM pending_schedule_retries"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def run_schedule_now(
+        self,
+        sched_id: str,
+        now_dt: datetime | None = None,
+        from_retry: bool = False,
+        target_dt: datetime | None = None,
+    ) -> dict[str, Any]:
         sched = self.get_schedule(sched_id)
         if sched is None:
             return {"ok": False, "error": "Horario no encontrado."}
+        now = now_dt or datetime.now()
         if sched["action_type"] == "scene":
             scene_id = str(sched["action_payload"].get("scene_id", ""))
-            res = self.run_scene(scene_id)
+            res = self.run_scene(scene_id, source="schedule")
+            if res.get("disabled"):
+                self._clear_pending_retry(sched_id)
+                if sched["trigger_type"] in ("sunrise", "sunset"):
+                    self._schedule_solar_job(sched)
+                return {"ok": False, "disabled": True, "schedule": sched["name"], "error": res.get("error")}
         else:
             res = self.execute_step(sched["action_payload"])
-        now_iso = datetime.now().isoformat(timespec="seconds")
+
+        if self._has_step_failure(res) and sched.get("retry_on_offline"):
+            base_target = target_dt or now
+            self._upsert_pending_retry(sched_id, base_target, int(sched.get("retry_window_minutes", 120)))
+            print(
+                f"[scheduler] paso offline/fallido en '{sched['name']}', encolado para reintento (ventana {sched.get('retry_window_minutes', 120)} min)",
+                flush=True,
+            )
+            if sched["trigger_type"] in ("sunrise", "sunset"):
+                self._schedule_solar_job(sched)
+            return {"ok": False, "retry_scheduled": True, "schedule": sched["name"], "result": res}
+
+        self._clear_pending_retry(sched_id)
+        now_iso = now.isoformat(timespec="seconds")
         with self._conn() as conn:
             conn.execute("UPDATE schedules SET last_run_at = ? WHERE id = ?", (now_iso, sched_id))
             conn.commit()
+        if from_retry:
+            print(f"[scheduler] horario recuperado tras corte/offline: {sched['name']} ({sched_id})", flush=True)
+            config_manager.log_event("info", "scheduler", f"Horario recuperado tras corte/offline: {sched['name']}")
         if sched["trigger_type"] in ("sunrise", "sunset"):
             self._schedule_solar_job(sched)
-        return {"ok": True, "schedule": sched["name"], "result": res}
+        return {"ok": True, "recovered": from_retry, "schedule": sched["name"], "result": res}
+
+    def process_pending_retries(self, now_dt: datetime | None = None) -> dict[str, Any]:
+        now = now_dt or datetime.now()
+        recovered: list[str] = []
+        expired: list[str] = []
+        skipped_disabled: list[str] = []
+        for row in self.list_pending_retries():
+            sid = row["schedule_id"]
+            sched = self.get_schedule(sid)
+            if not sched or not sched["enabled"]:
+                self._clear_pending_retry(sid)
+                skipped_disabled.append(sid)
+                continue
+            if sched["action_type"] == "scene":
+                sc = self.get_scene(str(sched["action_payload"].get("scene_id", "")))
+                if sc is None or not sc.get("enabled", True):
+                    self._clear_pending_retry(sid)
+                    skipped_disabled.append(sid)
+                    continue
+            exp_dt = datetime.fromisoformat(row["expires_at"])
+            if now > exp_dt:
+                self._clear_pending_retry(sid)
+                expired.append(sid)
+                print(
+                    f"[scheduler] ventana de reintento vencida, descartado: {sched['name']} ({sid})",
+                    flush=True,
+                )
+                continue
+            res = self.run_schedule_now(
+                sid,
+                now_dt=now,
+                from_retry=True,
+                target_dt=datetime.fromisoformat(row["target_time"]),
+            )
+            if res.get("ok"):
+                recovered.append(sid)
+        return {"recovered": recovered, "expired": expired, "skipped_disabled": skipped_disabled}
+
+    def _today_scheduled_datetime(self, sched: dict[str, Any], now: datetime) -> datetime | None:
+        day_abbr = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][now.weekday()]
+        if sched.get("days") and day_abbr not in sched["days"]:
+            return None
+        if sched["trigger_type"] == "fixed" and sched.get("time_hhmm"):
+            try:
+                hh, mm = [int(x) for x in str(sched["time_hhmm"]).split(":", 1)]
+                return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            except Exception:
+                return None
+        if sched["trigger_type"] in ("sunrise", "sunset"):
+            loc = config_manager.get_section("location")
+            lat, lon = loc.get("latitude"), loc.get("longitude")
+            if lat is None or lon is None:
+                return None
+            tz_name = loc.get("timezone") or "America/Argentina/Buenos_Aires"
+            times = compute_sun_times(float(lat), float(lon), tz_name, target_date=now.date())
+            key = "sunrise_iso" if sched["trigger_type"] == "sunrise" else "sunset_iso"
+            dt = datetime.fromisoformat(times[key]) + timedelta(minutes=int(sched.get("offset_minutes", 0)))
+            return dt.replace(tzinfo=None) if now.tzinfo is None else dt
+        return None
+
+    def check_missed_schedules_on_startup(self, now_dt: datetime | None = None) -> list[str]:
+        """Al iniciar Sitges Home, recupera horarios del día con retry_on_offline cuya hora pasó hace <= ventana y no corrieron hoy."""
+        now = now_dt or datetime.now()
+        today_prefix = now.date().isoformat()
+        triggered: list[str] = []
+        pending_ids = {r["schedule_id"] for r in self.list_pending_retries()}
+
+        for sched in self.list_schedules():
+            if not sched["enabled"] or not sched.get("retry_on_offline"):
+                continue
+            if sched["id"] in pending_ids:
+                continue
+            if sched.get("last_run_at") and str(sched["last_run_at"]).startswith(today_prefix):
+                continue
+            target_dt = self._today_scheduled_datetime(sched, now)
+            if target_dt is None:
+                continue
+            elapsed_s = (now - target_dt).total_seconds()
+            window_s = int(sched.get("retry_window_minutes", 120)) * 60
+            if 0 <= elapsed_s <= window_s:
+                res = self.run_schedule_now(sched["id"], now_dt=now, from_retry=True, target_dt=target_dt)
+                if res.get("ok") or res.get("retry_scheduled"):
+                    triggered.append(sched["id"])
+        return triggered
 
     def get_local_sun_times(self) -> dict[str, Any]:
         loc = config_manager.get_section("location")
@@ -557,14 +784,15 @@ class AutomationManager:
                 (timer_id, label.strip(), dur, ends_at.isoformat(timespec="seconds"), json.dumps(action or {}, ensure_ascii=False)),
             )
             conn.commit()
-        if self._started:
-            self._scheduler.add_job(
-                self._fire_timer,
-                trigger=DateTrigger(run_date=ends_at),
-                args=[timer_id],
-                id=f"timer_{timer_id}",
-                replace_existing=True,
-            )
+        if not self._started:
+            self.start()
+        self._scheduler.add_job(
+            self._fire_timer,
+            trigger=DateTrigger(run_date=ends_at),
+            args=[timer_id],
+            id=f"timer_{timer_id}",
+            replace_existing=True,
+        )
         timer_obj = next((t for t in self.list_timers() if t["id"] == timer_id), {})
         self._emit("timers_updated", {"timers": self.list_timers(only_active=True)})
         return timer_obj
@@ -585,6 +813,20 @@ class AutomationManager:
         self._emit("timers_updated", {"timers": self.list_timers(only_active=True)})
         return {"ok": True, "cancelled": len(job_ids)}
 
+    def _play_timer_alarm_chime(self) -> None:
+        """Reproduce una alarma audible de 3 tonos en Windows para garantizar que el temporizador siempre suene."""
+        import sys
+
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                for freq, dur_ms in ((880, 170), (1046, 170), (1318, 280)):
+                    winsound.Beep(freq, dur_ms)
+                    time.sleep(0.06)
+            except Exception as exc:
+                logger.warning("No se pudo reproducir beep de temporizador: %s", exc)
+
     def _fire_timer(self, timer_id: str) -> None:
         with self._conn() as conn:
             row = conn.execute("SELECT * FROM timers WHERE id = ? AND status = 'active'", (timer_id,)).fetchone()
@@ -595,21 +837,38 @@ class AutomationManager:
         label = row["label"] or "Temporizador"
         action = json.loads(row["action_json"] or "{}")
         msg = f"Finalizó el temporizador: {label}." if row["label"] else "Finalizó tu temporizador."
+        print(f"[timer-fire] id={timer_id} label={label!r}", flush=True)
+        logger.info("[timer-fire] id=%s label=%s", timer_id, label)
+
         if action and action.get("type"):
             self.execute_step(action)
+
+        # 1) Alarma audible inmediata en Windows
+        self._play_timer_alarm_chime()
+
+        # 2) Overlay en pantalla + actualización de lista de temporizadores
+        layer1_color = str(config_manager.get_section("ai").get("overlay_color_layer1") or "#10B981")
         self._emit(
             "voice_state",
             {
                 "state": "response",
                 "transcript": label,
                 "response": msg,
+                "source_layer": "layer1",
+                "provider_label": "Temporizador",
+                "accent_color": layer1_color,
                 "terminal": True,
                 "auto_hide_seconds": 8,
             },
         )
         self._emit("timers_updated", {"timers": self.list_timers(only_active=True)})
-        if self._tts_callback:
-            self._tts_callback(msg)
+
+        # 3) Anuncio TTS (sin silenciar errores)
+        try:
+            self._speak_tts(msg, source="timer")
+        except Exception as exc:
+            print(f"[timer-fire] error en TTS: {exc}", flush=True)
+            logger.warning("Error anunciando temporizador por TTS: %s", exc)
 
     # =========================================================================
     # Stopwatch (persisted running state + stopwatch_logs history in hub.db)
@@ -739,6 +998,12 @@ class AutomationManager:
                 self._refresh_daily_solar_jobs,
                 trigger=CronTrigger(hour=0, minute=1, timezone=tz),
                 id="solar_daily_refresh",
+                replace_existing=True,
+            )
+            self._scheduler.add_job(
+                self.process_pending_retries,
+                trigger=IntervalTrigger(seconds=75),
+                id="schedule_retry_poller",
                 replace_existing=True,
             )
 

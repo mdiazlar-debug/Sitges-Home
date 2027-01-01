@@ -13,6 +13,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { ToggleSwitch } from "./ToggleSwitch";
 import { api } from "../services/api";
 import type { AppLaunchMode, LauncherApp, LauncherAppPayload, TargetDisplay } from "../types/api";
 
@@ -391,15 +392,18 @@ export function AppModal({ initial, onClose, onSave }: AppModalProps) {
           </div>
 
           {mode === "app" && (
-            <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3">
-              <input
-                type="checkbox"
-                checked={fullscreen}
-                onChange={(e) => setFullscreen(e.target.checked)}
-                className="h-4 w-4 accent-[#0EA5E9]"
-              />
+            <div
+              onClick={() => setFullscreen((prev) => !prev)}
+              className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3"
+            >
               <span className="text-sm text-text-secondary">Iniciar en pantalla completa</span>
-            </label>
+              <ToggleSwitch
+                checked={fullscreen}
+                onChange={setFullscreen}
+                size="sm"
+                ariaLabel="Iniciar en pantalla completa"
+              />
+            </div>
           )}
 
           {error && (

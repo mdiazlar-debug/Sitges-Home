@@ -1,10 +1,14 @@
 import type {
+  AdvancedDevice,
+  AdvancedDeviceAction,
   AIModelOption,
   AIProviderInfo,
   AIProvidersResponse,
   AuthStatus,
   DisplayConfig,
+  DriveBackupFile,
   FixtureInfo,
+  GoogleAuthStatus,
   KeepAwakeStatus,
   LauncherApp,
   LauncherAppPayload,
@@ -13,6 +17,7 @@ import type {
   MicrophoneInfo,
   MonitorInfo,
   OllamaSuggestion,
+  RemoteStatus,
   RouterTestResult,
   SceneItem,
   ScheduleItem,
@@ -22,11 +27,13 @@ import type {
   SystemOverview,
   TimerItem,
   TtsVoicesResponse,
+  VacuumDevice,
   VoiceConfig,
   VoiceModelInfo,
   VoiceStatus,
   VolumeStatus,
   WakeWordValidation,
+  WeatherInfo,
 } from "../types/api";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8765";
@@ -58,6 +65,8 @@ export const api = {
   getHealth: () => request<{ status: string; app: string; version: string; platform: string }>("/health"),
   getAuthStatus: () => request<AuthStatus>("/api/auth/status"),
   getOverview: () => request<SystemOverview>("/api/system/overview"),
+  getWeather: (refresh = false) =>
+    request<WeatherInfo>(`/api/system/weather?refresh=${refresh}`),
   getConfig: () => request<{ config: Record<string, unknown>; data_dir: string }>("/api/config"),
 
   // Micrófono (placeholder de estado en Fase 1)
@@ -270,6 +279,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  setLayer1OverlayColor: (color: string) =>
+    request<{ overlay_color_layer1: string }>("/api/ai/overlay-color/layer1", {
+      method: "PUT",
+      body: JSON.stringify({ color }),
+    }),
   getOllamaStatus: () => request<OllamaSuggestion>("/api/ai/ollama/status"),
 
   // Phase 3: Location, Domotics, Scenes, Schedules & Timers
@@ -341,6 +355,58 @@ export const api = {
       "/api/fixtures/tuya_lan/scan",
       { method: "POST" }
     ),
+
+  // Robot Vacuums (Tuya category `sd`)
+  listVacuums: (refresh = false) =>
+    request<{ vacuums: VacuumDevice[] }>(`/api/domotics/vacuums?refresh=${refresh ? "true" : "false"}`),
+  sendVacuumCommand: (deviceId: string, code: string, value: unknown) =>
+    request<{
+      ok: boolean;
+      id: string;
+      name: string;
+      code: string;
+      value: unknown;
+      vacuum?: VacuumDevice;
+      error?: string | null;
+    }>(`/api/domotics/vacuums/${encodeURIComponent(deviceId)}/command`, {
+      method: "POST",
+      body: JSON.stringify({ code, value }),
+    }),
+
+  // Generic Advanced Domotics Devices ("Otros dispositivos")
+  listAdvancedDevices: (refresh = false, onlyDashboard = false) =>
+    request<{ devices: AdvancedDevice[] }>(
+      `/api/domotics/advanced-devices?refresh=${refresh ? "true" : "false"}&only_dashboard=${onlyDashboard ? "true" : "false"}`
+    ),
+  saveAdvancedDeviceConfig: (
+    deviceId: string,
+    payload: {
+      display_name?: string;
+      actions?: AdvancedDeviceAction[];
+      show_on_dashboard?: boolean;
+      show_on_remote?: boolean;
+    }
+  ) =>
+    request<{ ok: boolean; device: AdvancedDevice }>(
+      `/api/domotics/advanced-devices/${encodeURIComponent(deviceId)}/config`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+  executeAdvancedDeviceAction: (deviceId: string, code: string, value: unknown) =>
+    request<{
+      ok: boolean;
+      id: string;
+      name: string;
+      code: string;
+      value: unknown;
+      device?: AdvancedDevice;
+      error?: string | null;
+    }>(`/api/domotics/advanced-devices/${encodeURIComponent(deviceId)}/action`, {
+      method: "POST",
+      body: JSON.stringify({ code, value }),
+    }),
 
   // Sonoff LAN
   listSonoffDevices: () => request<{ devices: Array<Record<string, unknown>> }>("/api/fixtures/sonoff_lan/devices"),
@@ -453,6 +519,92 @@ export const api = {
       method: "POST",
     }),
   deleteStopwatchLog: (id: string) => request<{ deleted: string }>(`/api/stopwatch/logs/${id}`, { method: "DELETE" }),
+
+  // Phase 4: Encrypted Backup (.sitgesbackup), Google OAuth/Drive & LAN Mobile Remote
+  exportBackup: async (password: string, include_secrets: boolean): Promise<{ blob: Blob; filename: string }> => {
+    const resp = await fetch(`${API_BASE}/api/backup/export`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password, include_secrets }),
+    });
+    if (!resp.ok) {
+      let msg = `Error HTTP ${resp.status}`;
+      try {
+        const j = await resp.json();
+        if (j?.detail) msg = String(j.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const cd = resp.headers.get("content-disposition") || "";
+    const match = cd.match(/filename="([^"]+)"/i);
+    const filename = match ? match[1] : "sitges-home.sitgesbackup";
+    return { blob: await resp.blob(), filename };
+  },
+  importBackup: (password: string, data_base64: string, restore_secrets = true) =>
+    request<{
+      ok: boolean;
+      restored_files: string[];
+      restored_secrets: number;
+      pre_restore_backup: string;
+      restart_recommended: boolean;
+      tv_relink_note: string;
+    }>("/api/backup/import", {
+      method: "POST",
+      body: JSON.stringify({ password, data_base64, restore_secrets }),
+    }),
+
+  getGoogleAuthStatus: () => request<GoogleAuthStatus>("/api/auth/google/status"),
+  saveGoogleClientConfig: (raw_json: string) =>
+    request<GoogleAuthStatus>("/api/auth/google/client-config", {
+      method: "POST",
+      body: JSON.stringify({ raw_json }),
+    }),
+  deleteGoogleClientConfig: () =>
+    request<GoogleAuthStatus>("/api/auth/google/client-config", { method: "DELETE" }),
+  startGoogleLogin: () =>
+    request<{ ok: boolean; auth_url?: string; error?: string }>("/api/auth/google/login", {
+      method: "POST",
+    }),
+  logoutGoogle: () => request<GoogleAuthStatus>("/api/auth/google/logout", { method: "POST" }),
+  listDriveBackups: () => request<{ ok: boolean; files: DriveBackupFile[] }>("/api/auth/google/drive/backups"),
+  uploadBackupToDrive: (password: string, include_secrets: boolean) =>
+    request<{ ok: boolean; file: DriveBackupFile }>("/api/auth/google/drive/upload", {
+      method: "POST",
+      body: JSON.stringify({ password, include_secrets }),
+    }),
+  restoreBackupFromDrive: (file_id: string, password: string) =>
+    request<{ ok: boolean; restored_files: string[]; tv_relink_note: string }>("/api/auth/google/drive/restore", {
+      method: "POST",
+      body: JSON.stringify({ file_id, password }),
+    }),
+  deleteDriveBackup: (file_id: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/auth/google/drive/backups/${encodeURIComponent(file_id)}`, {
+      method: "DELETE",
+    }),
+
+  getRemoteStatus: () => request<RemoteStatus>("/api/remote/status"),
+  startRemote: (port?: number, selected_ip?: string) =>
+    request<RemoteStatus>("/api/remote/start", {
+      method: "POST",
+      body: JSON.stringify({ port, selected_ip }),
+    }),
+  stopRemote: () => request<RemoteStatus>("/api/remote/stop", { method: "POST" }),
+  setRemoteIp: (ip: string) =>
+    request<RemoteStatus>("/api/remote/ip", {
+      method: "POST",
+      body: JSON.stringify({ ip }),
+    }),
+  regenerateRemotePin: () => request<RemoteStatus>("/api/remote/pin/regenerate", { method: "POST" }),
+  revokeRemoteSession: (sessionId: string) =>
+    request<{ revoked: string; status: RemoteStatus }>(`/api/remote/sessions/${sessionId}`, {
+      method: "DELETE",
+    }),
+  revokeAllRemoteSessions: () =>
+    request<{ revoked_count: number; status: RemoteStatus }>("/api/remote/sessions", {
+      method: "DELETE",
+    }),
 
   // System PC
   setVolume: (level: number) =>

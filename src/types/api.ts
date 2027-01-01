@@ -100,6 +100,9 @@ export type VoiceEngineState =
 
 export interface VoiceConfig {
   enabled: boolean;
+  voice_auto_listen_on_start?: boolean;
+  voice_follow_up_after_reply?: boolean;
+  whisper_vocab_hints?: string[];
   wake_word: string;
   wake_word_aliases: string[];
   wake_debug_log: boolean;
@@ -221,6 +224,8 @@ export interface AIProviderInfo {
   model: string;
   base_url: string;
   default_base_url?: string;
+  overlay_color?: string;
+  default_overlay_color?: string;
   aliases: string[];
   requires_key: boolean;
   key_url: string;
@@ -238,6 +243,8 @@ export interface AIProviderInfo {
 
 export interface AIProvidersResponse {
   default_provider: string;
+  overlay_color_layer1?: string;
+  default_overlay_color_layer1?: string;
   auto_fallback?: boolean;
   fallback_tts_notice?: boolean;
   priority_order?: string[];
@@ -254,6 +261,9 @@ export interface RouterTestResult {
   confirmation_action?: string;
   provider_id?: string;
   provider_name?: string;
+  source_layer?: "layer1" | "layer2";
+  provider_label?: string;
+  accent_color?: string;
   prefix_matched?: string;
   alias_matched?: string;
   question?: string;
@@ -269,6 +279,45 @@ export interface LocationConfig {
   latitude: number | null;
   longitude: number | null;
   timezone: string;
+}
+
+export interface WeatherDayInfo {
+  date: string | null;
+  temp_max: number | null;
+  temp_min: number | null;
+  precipitation_probability_max: number | null;
+  weather_code: number | null;
+  condition: string;
+  icon: string;
+}
+
+export interface WeatherInfo {
+  available: boolean;
+  reason?: string;
+  message?: string;
+  city_name?: string | null;
+  latitude?: number;
+  longitude?: number;
+  timezone?: string;
+  current?: {
+    temperature: number | null;
+    apparent_temperature: number | null;
+    humidity: number | null;
+    wind_speed: number | null;
+    weather_code: number | null;
+    is_day: boolean;
+    condition: string;
+    icon: string;
+  };
+  today?: WeatherDayInfo | null;
+  tomorrow?: WeatherDayInfo | null;
+  fetched_at?: number;
+}
+
+export interface NetworkInfo {
+  online: boolean;
+  net_type: "wifi" | "ethernet" | "offline" | "unknown";
+  ssid: string | null;
 }
 
 export interface SolarInfo {
@@ -291,8 +340,81 @@ export interface DomoticsFavoriteItem {
   category?: string;
   power_code?: string | null;
   supports_power?: boolean;
+  is_vacuum?: boolean;
   online?: boolean | null;
   is_on?: boolean | null;
+}
+
+export interface VacuumCommandSpec {
+  type: string;
+  range?: string[];
+  min?: number;
+  max?: number;
+  unit?: string;
+}
+
+export interface VacuumCapabilities {
+  commands: Record<string, VacuumCommandSpec>;
+  can_start: boolean;
+  can_pause: boolean;
+  pause_command: { code: string; value: unknown } | null;
+  can_charge: boolean;
+  charge_command: { code: string; value: unknown } | null;
+  can_seek: boolean;
+  modes: string[];
+  suction_levels: string[];
+  water_levels: string[];
+  directions: string[];
+}
+
+export interface VacuumDevice {
+  id: string;
+  name: string;
+  category: string;
+  control_mode: string;
+  online: boolean | null;
+  status: Record<string, unknown>;
+  status_code: string | null;
+  status_label: string;
+  battery: number | null;
+  clean_time: number | null;
+  clean_area: number | null;
+  edge_brush: number | null;
+  filter_life: number | null;
+  aliases: string[];
+  capabilities: VacuumCapabilities;
+}
+
+export type AdvancedActionKind = "button" | "select" | "dpad" | "metric";
+
+export interface AdvancedDeviceAction {
+  id: string;
+  code: string;
+  label: string;
+  kind: AdvancedActionKind;
+  enabled: boolean;
+  value?: unknown;
+  options?: string[];
+  unit?: string;
+}
+
+export interface AdvancedDevice {
+  id: string;
+  name: string;
+  display_name: string;
+  category: string;
+  category_label: string;
+  control_mode: string;
+  online: boolean | null;
+  status_label: string;
+  status: Record<string, unknown>;
+  functions: Record<string, VacuumCommandSpec>;
+  status_range: Record<string, VacuumCommandSpec>;
+  suggested_actions: AdvancedDeviceAction[];
+  actions: AdvancedDeviceAction[];
+  show_on_dashboard: boolean;
+  show_on_remote: boolean;
+  configured: boolean;
 }
 
 export interface SceneItem {
@@ -317,6 +439,8 @@ export interface ScheduleItem {
   action_type: "scene" | "device";
   action_payload: Record<string, unknown>;
   enabled: boolean;
+  retry_on_offline?: boolean;
+  retry_window_minutes?: number;
   last_run_at: string | null;
   next_run_at: string | null;
 }
@@ -347,6 +471,45 @@ export interface StopwatchStatus {
   logs: StopwatchLogItem[];
 }
 
+export interface GoogleAuthStatus extends AuthStatus {
+  configured: boolean;
+  client_id_masked?: string | null;
+  login_in_progress?: boolean;
+  last_error?: string | null;
+  scope_note?: string;
+  setup_guide?: string[];
+}
+
+export interface DriveBackupFile {
+  id: string;
+  name: string;
+  created_at?: string;
+  modified_at?: string;
+  size_bytes: number;
+}
+
+export interface RemoteSessionItem {
+  id: string;
+  device_name: string;
+  user_agent: string;
+  client_ip: string;
+  created_at: string;
+  last_seen_at: string;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  port: number;
+  available_ips: string[];
+  selected_ip: string;
+  remote_url: string;
+  qr_svg: string | null;
+  pin: string | null;
+  pin_remaining_seconds: number;
+  sessions: RemoteSessionItem[];
+  firewall_note: string;
+}
+
 export interface SystemOverview {
   branding: {
     app_name: string;
@@ -369,6 +532,7 @@ export interface SystemOverview {
   media_session?: MediaSessionInfo;
   location?: LocationConfig;
   solar?: SolarInfo;
+  network?: NetworkInfo;
   domotics_favorites?: DomoticsFavoriteItem[];
   scenes_quick?: SceneItem[];
   active_timers?: TimerItem[];

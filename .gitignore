@@ -22,6 +22,9 @@ subir.bat
 *.db
 *.sqlite3
 *.sitgesbackup
+google_oauth_client.json
+client_secret*.json
+backups/
 backend/data/
 devices.json
 tinytuya.json
