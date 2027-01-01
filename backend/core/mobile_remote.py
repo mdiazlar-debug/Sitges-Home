@@ -767,6 +767,7 @@ class RemoteManager:
                 host="0.0.0.0",
                 port=self._port,
                 log_level="warning",
+                log_config=None,
                 access_log=False,
             )
             server = uvicorn.Server(uv_cfg)

@@ -1,12 +1,24 @@
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WindowEvent, Wry,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, Position, RunEvent, Size, WindowEvent, Wry,
 };
 use tauri_plugin_autostart::MacosLauncher;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct BackendProcessState {
+    child: Mutex<Option<Child>>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct MainWindowState {
@@ -262,9 +274,80 @@ fn set_voice_overlay(
     Ok(())
 }
 
-fn stop_sidecar_if_running() {
-    // Hook preparado para Fase 5: terminar limpiamente el proceso sidecar PyInstaller
-    // antes de cerrar la aplicación para evitar procesos huérfanos en Windows.
+fn resolve_packaged_backend_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let res_dir = app.path().resource_dir().ok()?;
+    let candidates = [
+        res_dir.join("backend").join("sitges-backend.exe"),
+        res_dir
+            .join("resources")
+            .join("backend")
+            .join("sitges-backend.exe"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn wait_for_backend_port(timeout_ms: u64) {
+    let addr: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn start_packaged_backend_if_release(app: &tauri::AppHandle) {
+    // En desarrollo (`npm run dev:tauri`), el backend corre en .venv vía scripts/dev.mjs.
+    #[cfg(not(debug_assertions))]
+    {
+        if let Some(exe_path) = resolve_packaged_backend_exe(app) {
+            let mut cmd = Command::new(&exe_path);
+            if let Some(parent) = exe_path.parent() {
+                cmd.current_dir(parent);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            if let Ok(child) = cmd.spawn() {
+                if let Some(state) = app.try_state::<BackendProcessState>() {
+                    if let Ok(mut guard) = state.child.lock() {
+                        *guard = Some(child);
+                    }
+                }
+                wait_for_backend_port(3000);
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = app;
+    }
+}
+
+fn stop_sidecar_if_running(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<BackendProcessState>() {
+        if let Ok(mut guard) = state.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let pid = child.id();
+                #[cfg(target_os = "windows")]
+                {
+                    let mut tk = Command::new("taskkill");
+                    tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    let _ = tk.status();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 fn toggle_main_window(app: &tauri::AppHandle) {
@@ -295,12 +378,22 @@ pub fn run() {
         }
     }
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .manage(BackendProcessState {
+            child: Mutex::new(None),
+        })
         .manage(TrayItemsState {
             toggle_listen: Mutex::new(None),
             toggle_mic: Mutex::new(None),
             toggle_keep_awake: Mutex::new(None),
         })
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -312,6 +405,8 @@ pub fn run() {
             update_tray_state
         ])
         .setup(|app| {
+            start_packaged_backend_if_release(app.handle());
+
             let toggle_i = MenuItem::with_id(
                 app,
                 "toggle_window",
@@ -371,7 +466,7 @@ pub fn run() {
                         if let Some(main_win) = app.get_webview_window("main") {
                             save_main_window_state(app, &main_win);
                         }
-                        stop_sidecar_if_running();
+                        stop_sidecar_if_running(app);
                         app.exit(0);
                     }
                     _ => {}
@@ -393,22 +488,27 @@ pub fn run() {
             tray_builder.build(app)?;
 
             // Restaurar estado de la ventana principal (maximizada por defecto la primera vez; no aplica al overlay)
+            let start_minimized = std::env::args().any(|a| a == "--minimized");
             if let Some(main_win) = app.get_webview_window("main") {
-                match load_main_window_state(app.handle()) {
-                    None => {
-                        let _ = main_win.maximize();
-                    }
-                    Some(st) => {
-                        if st.maximized {
+                if start_minimized {
+                    let _ = main_win.hide();
+                } else {
+                    match load_main_window_state(app.handle()) {
+                        None => {
                             let _ = main_win.maximize();
-                        } else {
-                            if let (Some(w), Some(h)) = (st.width, st.height) {
-                                if w >= 640 && h >= 480 {
-                                    let _ = main_win.set_size(Size::Physical(PhysicalSize::new(w, h)));
+                        }
+                        Some(st) => {
+                            if st.maximized {
+                                let _ = main_win.maximize();
+                            } else {
+                                if let (Some(w), Some(h)) = (st.width, st.height) {
+                                    if w >= 640 && h >= 480 {
+                                        let _ = main_win.set_size(Size::Physical(PhysicalSize::new(w, h)));
+                                    }
                                 }
-                            }
-                            if let (Some(x), Some(y)) = (st.x, st.y) {
-                                let _ = main_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                                if let (Some(x), Some(y)) = (st.x, st.y) {
+                                    let _ = main_win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                                }
                             }
                         }
                     }
@@ -436,6 +536,12 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("Error ejecutando Sitges Home");
+        .build(tauri::generate_context!())
+        .expect("Error construyendo Sitges Home");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            stop_sidecar_if_running(app_handle);
+        }
+    });
 }

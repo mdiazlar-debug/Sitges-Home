@@ -1,6 +1,6 @@
 [package]
 name = "sitges-home"
-version = "0.1.0"
+version = "1.0.0"
 description = "Sitges Home - Centro de control y asistente de escritorio para PC conectada a TV"
 authors = ["Sitges Home Contributors"]
 license = "GPL-3.0-only"
@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

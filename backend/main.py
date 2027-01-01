@@ -1102,9 +1102,52 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         ws_manager.disconnect(websocket)
 
 
+def _configure_runtime_logging() -> None:
+    """Configura logging rotativo a %APPDATA%\\sitges-home\\logs\\backend.log y protege --noconsole."""
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    logs_dir = config_manager.data_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / "backend.log"
+
+    # En PyInstaller con console=False, sys.stdout / sys.stderr pueden ser None y uvicorn consulta isatty()
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            stream = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+            if sys.stdout is None:
+                sys.stdout = stream
+            if sys.stderr is None:
+                sys.stderr = stream
+        except Exception:
+            pass
+
+    root = logging.getLogger()
+    if not any(isinstance(h, RotatingFileHandler) for h in root.handlers):
+        handler = RotatingFileHandler(
+            log_path,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        root.setLevel(logging.INFO)
+        root.addHandler(handler)
+
+
 if __name__ == "__main__":
     import uvicorn
 
+    _configure_runtime_logging()
     host = os.environ.get("SITGES_HOME_HOST", BRANDING.default_host)
     port = int(os.environ.get("SITGES_HOME_PORT", str(BRANDING.default_port)))
-    uvicorn.run(app, host=host, port=port)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        reload=False,
+        log_config=None,
+        access_log=False,
+    )

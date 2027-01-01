@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -44,9 +45,22 @@ class LoadedFixture:
         }
 
 
+def _default_fixtures_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand = Path(meipass) / "backend" / "fixtures"
+            if cand.exists():
+                return cand
+        exe_cand = Path(sys.executable).resolve().parent / "_internal" / "backend" / "fixtures"
+        if exe_cand.exists():
+            return exe_cand
+    return Path(__file__).resolve().parent.parent / "fixtures"
+
+
 class FixtureLoader:
     def __init__(self, fixtures_dir: Path | None = None) -> None:
-        self.fixtures_dir = fixtures_dir or (Path(__file__).resolve().parent.parent / "fixtures")
+        self.fixtures_dir = fixtures_dir or _default_fixtures_dir()
         self._fixtures: dict[str, LoadedFixture] = {}
 
     def discover_and_register(self, app: FastAPI) -> list[LoadedFixture]:

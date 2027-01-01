@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 class BrandingConfig:
     app_name: str = "Sitges Home"
     app_slug: str = "sitges-home"
-    app_version: str = "0.1.0"
+    app_version: str = "1.0.0"
     app_license: str = "GPL-3.0-only"
     description: str = "Centro de control y asistente de escritorio para PC conectada a TV"
     backup_extension: str = ".sitgesbackup"

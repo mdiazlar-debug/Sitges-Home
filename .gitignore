@@ -9,8 +9,11 @@ __pycache__/
 # Builds
 dist/
 build/
+backend/build/
+backend/dist/
 src-tauri/target/
 src-tauri/binaries/
+src-tauri/resources/backend/
 *.exe
 *.msi
 *.nsis
