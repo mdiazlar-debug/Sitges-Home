@@ -354,7 +354,7 @@ VACUUM_STATUS_LABELS_ES: dict[str, str] = {
     "random": "Limpieza aleatoria",
     "goto_charge": "Volviendo a la base",
     "chargego": "Volviendo a la base",
-    "charging": "Cargando",
+    "charging": "En base (cargando)",
     "charge_done": "Carga completa",
     "paused": "Pausada",
     "pause": "Pausada",

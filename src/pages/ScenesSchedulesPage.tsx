@@ -11,7 +11,9 @@ import {
   Sun,
   Timer,
   Trash2,
+  Zap,
 } from "lucide-react";
+import { ConditionalRulesTab } from "../components/ConditionalRulesTab";
 import {
   SceneEditorModal,
   type DomoticsDeviceOption,
@@ -33,7 +35,7 @@ interface ScenesSchedulesPageProps {
   onRefreshGlobal: () => Promise<void>;
 }
 
-type TabKey = "scenes" | "schedules" | "timers" | "stopwatch";
+type TabKey = "scenes" | "schedules" | "rules" | "timers" | "stopwatch";
 
 function formatHms(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
@@ -257,6 +259,7 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
         {[
           { id: "scenes" as TabKey, label: "Escenas", icon: Sparkles },
           { id: "schedules" as TabKey, label: "Horarios y Sol", icon: CalendarClock },
+          { id: "rules" as TabKey, label: "Reglas condicionales", icon: Zap },
           { id: "timers" as TabKey, label: `Temporizadores (${timers.length})`, icon: Timer },
           {
             id: "stopwatch" as TabKey,
@@ -784,6 +787,9 @@ export function ScenesSchedulesPage({ onNotice, onRefreshGlobal }: ScenesSchedul
           </section>
         </div>
       )}
+
+      {/* TAB: Reglas condicionales */}
+      {tab === "rules" && <ConditionalRulesTab scenes={scenes} onNotice={onNotice} />}
 
       {/* Modal Editor Visual de Escenas */}
       {editorState && (

@@ -54,6 +54,11 @@ LAYER1_REFERENCE: list[dict[str, Any]] = [
         "action": "Escenas y Scheduler SQLite",
     },
     {
+        "category": "Radios y Ambiente",
+        "examples": ["poné ruido de lluvia", "poné fogata / chimenea", "poné ruido blanco / rosa / marrón / viento", "poné [nombre de radio]", "apagá la radio en 30 minutos", "detené la radio"],
+        "action": "Sonidos offline (Web Audio) y Radios guardadas",
+    },
+    {
         "category": "Energía y PC",
         "examples": ["mantené la compu despierta", "desactivá mantener despierta", "apagá la compu (requiere confirmación)"],
         "action": "Keep-Awake / Apagado seguro",
@@ -564,6 +569,140 @@ class HybridRouter:
                         "spoken_response": text,
                         "result": res,
                     }
+
+        # --- 1.8 Radios en vivo y Sonidos ambiente (Capa 1 local) ---
+        radio_time_norm = normalize_spanish_time_numbers(norm)
+        radio_sleep_m = re.match(
+            r"^(?:apaga|apagar|detene|detener|para|parar)\s+(?:la\s+|el\s+)?(?:radio|sonido|ruido|ambiente)(?:\s+ambiente)?\s+en\s+(\d+)\s+(segundos?|minutos?|horas?)$",
+            radio_time_norm,
+        )
+        if radio_sleep_m:
+            amount = int(radio_sleep_m.group(1))
+            unit = radio_sleep_m.group(2)
+            mins = amount * 60.0 if unit.startswith("hora") else (amount / 60.0 if unit.startswith("segundo") else float(amount))
+            res: dict[str, Any] = {"simulated": True, "minutes": mins}
+            if not simulate:
+                import asyncio
+                from backend.core.radio_ambient import radio_ambient_manager
+
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(radio_ambient_manager.set_sleep_timer(mins))
+                except RuntimeError:
+                    asyncio.run(radio_ambient_manager.set_sleep_timer(mins))
+                res = radio_ambient_manager.get_state()
+            msg = f"Programado: la radio se apagará suavemente en {amount} {unit}."
+            return {
+                "ok": True,
+                "layer": "layer1",
+                "intent": "radio_sleep_timer",
+                "params": {"minutes": mins},
+                "simulated": simulate,
+                "result": res,
+                "response": msg,
+                "spoken_response": msg,
+            }
+
+        if re.search(
+            r"\b(apaga|apagar|detene|deten|detener|para|parar|corta|cortar)\b.*\b(radio|sonido ambiente|ruido blanco|ruido rosa|ruido marron|ruido de lluvia|lluvia|sonido de lluvia|viento|fogata|fuego|lena|chimenea)\b",
+            norm,
+        ) or re.match(r"^(?:apaga|apagar|detene|deten|detener|para|parar)\s+(?:la\s+radio|el\s+sonido|el\s+ruido|la\s+fogata|la\s+chimenea)$", norm):
+            res = {"simulated": True}
+            if not simulate:
+                import asyncio
+                from backend.core.radio_ambient import radio_ambient_manager
+
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(radio_ambient_manager.stop(reason="voice"))
+                except RuntimeError:
+                    asyncio.run(radio_ambient_manager.stop(reason="voice"))
+                res = radio_ambient_manager.get_state()
+            return {
+                "ok": True,
+                "layer": "layer1",
+                "intent": "radio_stop",
+                "simulated": simulate,
+                "result": res,
+                "response": "Radio / sonido ambiente detenido.",
+                "spoken_response": "Listo, detuve el sonido.",
+            }
+
+        ambient_play_m = re.search(
+            r"\b(pone|pon|poner|reproduci|reproducir|activa|activar|prende|prender)\b.*\b(?:ruido|sonido)?\s*(?:de\s+)?(lluvia|blanco|rosa|marron|viento|fogata|fuego|lena|chimenea)\b",
+            norm,
+        )
+        if ambient_play_m and re.search(r"\b(ruido|sonido|lluvia|viento|ambiente|fogata|fuego|lena|chimenea)\b", norm):
+            amb_map = {
+                "blanco": ("white", "Ruido blanco"),
+                "rosa": ("pink", "Ruido rosa"),
+                "marron": ("brown", "Ruido marrón"),
+                "lluvia": ("rain", "Lluvia suave"),
+                "viento": ("wind", "Viento suave"),
+                "fogata": ("fireplace", "Fogata (leña crepitando)"),
+                "fuego": ("fireplace", "Fogata (leña crepitando)"),
+                "lena": ("fireplace", "Fogata (leña crepitando)"),
+                "chimenea": ("fireplace", "Fogata (leña crepitando)"),
+            }
+            amb_id, amb_label = amb_map[ambient_play_m.group(2)]
+            res = {"simulated": True, "ambient_id": amb_id}
+            if not simulate:
+                import asyncio
+                from backend.core.radio_ambient import radio_ambient_manager
+
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(radio_ambient_manager.play_ambient(amb_id))
+                except RuntimeError:
+                    asyncio.run(radio_ambient_manager.play_ambient(amb_id))
+                res = radio_ambient_manager.get_state()
+            msg = f"Reproduciendo {amb_label}."
+            return {
+                "ok": True,
+                "layer": "layer1",
+                "intent": "ambient_play",
+                "params": {"ambient_id": amb_id},
+                "simulated": simulate,
+                "result": res,
+                "response": msg,
+                "spoken_response": msg,
+            }
+
+        radio_play_m = re.match(
+            r"^(?:pone|pon|poner|reproduci|reproducir|escucha|escuchar|sintoniza|sintonizar)\s+(?:la\s+radio\s+|radio\s+)?(.+)$",
+            norm,
+        )
+        if radio_play_m:
+            q_radio = radio_play_m.group(1).strip()
+            try:
+                from backend.core.radio_ambient import radio_ambient_manager
+
+                st = radio_ambient_manager.find_station_by_name(q_radio)
+            except Exception:
+                st = None
+            if st is not None:
+                res = {"simulated": True, "station_id": st["id"], "station_name": st["name"]}
+                if not simulate:
+                    import asyncio
+                    from backend.core.radio_ambient import radio_ambient_manager
+
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(radio_ambient_manager.play_station(st["id"]))
+                    except RuntimeError:
+                        asyncio.run(radio_ambient_manager.play_station(st["id"]))
+                    res = radio_ambient_manager.get_state()
+                msg = f"Reproduciendo {st['name']}."
+                return {
+                    "ok": True,
+                    "layer": "layer1",
+                    "intent": "radio_play",
+                    "params": {"station_id": st["id"], "station_name": st["name"]},
+                    "simulated": simulate,
+                    "result": res,
+                    "response": msg,
+                    "spoken_response": msg,
+                }
 
         # --- 2. Temporizadores (cancelar, temporizador simple, apagar dispositivo en N min) ---
         if re.search(r"\b(cancela|cancelar|borra|borrar|detene|deten)\b.*\btemporizador", norm):

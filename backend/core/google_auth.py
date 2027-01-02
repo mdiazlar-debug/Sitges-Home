@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 import httpx
 
-from backend.core.backup import export_backup_bytes, import_backup_bytes
+from backend.core.backup import build_backup_filename, export_backup_bytes, import_backup_bytes
 from backend.core.branding import BRANDING
 from backend.core.config import config_manager
 
@@ -60,8 +60,20 @@ def _client_config_path() -> Path:
     return config_manager.data_dir / "google_oauth_client.json"
 
 
-def _load_client_config() -> dict[str, str] | None:
-    path = _client_config_path()
+def _embedded_client_config_path() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / "backend" / "oauth_client_embedded.json"
+        if cand.is_file():
+            return cand
+    if getattr(sys, "frozen", False):
+        exe_cand = Path(sys.executable).resolve().parent / "_internal" / "backend" / "oauth_client_embedded.json"
+        if exe_cand.is_file():
+            return exe_cand
+    return Path(__file__).resolve().parent.parent / "oauth_client_embedded.json"
+
+
+def _parse_client_json_file(path: Path) -> dict[str, str] | None:
     if not path.is_file():
         return None
     try:
@@ -79,6 +91,35 @@ def _load_client_config() -> dict[str, str] | None:
         }
     except Exception:
         return None
+
+
+def _resolve_client_config() -> tuple[dict[str, str] | None, str]:
+    """Prioridad: 1) override usuario en AppData, 2) cliente embebido en build, 3) ninguno."""
+    user_cfg = _parse_client_json_file(_client_config_path())
+    if user_cfg is not None:
+        return (user_cfg, "user")
+    emb_cfg = _parse_client_json_file(_embedded_client_config_path())
+    if emb_cfg is not None:
+        return (emb_cfg, "embedded")
+    return (None, "none")
+
+
+def _load_client_config() -> dict[str, str] | None:
+    cfg, _src = _resolve_client_config()
+    return cfg
+
+
+def format_oauth_error_es(error_code: str | None) -> str:
+    code = str(error_code or "").strip()
+    if code == "access_denied":
+        return (
+            "Google denegó el acceso (access_denied). Si el proyecto de Google Cloud está en modo Prueba, "
+            "tu cuenta de Google debe estar habilitada como usuario de prueba, o podés cargar tu propio "
+            "client_secret.json en la sección Avanzado."
+        )
+    if not code:
+        return "No se pudo completar el inicio de sesión con Google."
+    return f"Inicio de sesión cancelado o rechazado por Google ({code})."
 
 
 def _mask_client_id(cid: str) -> str:
@@ -105,12 +146,17 @@ class GoogleDriveAuthManager:
                 pass
 
     def get_status(self) -> dict[str, Any]:
-        client_cfg = _load_client_config()
+        client_cfg, client_source = _resolve_client_config()
+        has_user_override = _parse_client_json_file(_client_config_path()) is not None
+        has_embedded_client = _parse_client_json_file(_embedded_client_config_path()) is not None
         auth_status = config_manager.get_auth_status()
         has_tokens = bool(self._read_tokens())
         return {
             **auth_status,
             "configured": client_cfg is not None,
+            "client_source": client_source,
+            "has_user_override": has_user_override,
+            "has_embedded_client": has_embedded_client,
             "client_id_masked": _mask_client_id(client_cfg["client_id"]) if client_cfg else None,
             "authenticated": bool(auth_status.get("authenticated")) and has_tokens,
             "login_in_progress": self._login_in_progress,
@@ -233,7 +279,7 @@ class GoogleDriveAuthManager:
                     self._last_login_error = "Tiempo de espera agotado para iniciar sesión con Google."
                     return
                 if result_holder.get("error"):
-                    self._last_login_error = f"Inicio de sesión cancelado: {result_holder['error']}"
+                    self._last_login_error = format_oauth_error_es(result_holder.get("error"))
                     return
                 if result_holder.get("state") != state or not result_holder.get("code"):
                     self._last_login_error = "Respuesta OAuth inválida (state/code)."
@@ -384,7 +430,7 @@ class GoogleDriveAuthManager:
                 GOOGLE_DRIVE_FILES_URI,
                 params={
                     "spaces": "appDataFolder",
-                    "fields": "files(id,name,createdTime,modifiedTime,size)",
+                    "fields": "files(id,name,createdTime,modifiedTime,size,appProperties)",
                     "orderBy": "modifiedTime desc",
                     "pageSize": 30,
                 },
@@ -392,26 +438,44 @@ class GoogleDriveAuthManager:
             )
             resp.raise_for_status()
             files = resp.json().get("files", [])
-        return [
-            {
-                "id": f.get("id"),
-                "name": f.get("name"),
-                "created_at": f.get("createdTime"),
-                "modified_at": f.get("modifiedTime"),
-                "size_bytes": int(f.get("size") or 0),
-            }
-            for f in files
-        ]
+        out: list[dict[str, Any]] = []
+        for f in files:
+            name = str(f.get("name") or "")
+            props = f.get("appProperties") if isinstance(f.get("appProperties"), dict) else {}
+            inc_sec: bool | None = None
+            if "includes_secrets" in props:
+                inc_sec = str(props["includes_secrets"]).lower() == "true"
+            elif "_con_claves." in name.lower():
+                inc_sec = True
+            elif "_sin_claves." in name.lower():
+                inc_sec = False
+            out.append(
+                {
+                    "id": f.get("id"),
+                    "name": name,
+                    "created_at": f.get("createdTime"),
+                    "modified_at": f.get("modifiedTime"),
+                    "size_bytes": int(f.get("size") or 0),
+                    "includes_secrets": inc_sec,
+                }
+            )
+        return out
 
-    def upload_backup_to_drive(self, password: str, include_secrets: bool = False) -> dict[str, Any]:
+    def upload_backup_to_drive(self, password: str, include_secrets: bool = True) -> dict[str, Any]:
         token = self._get_valid_access_token()
         # Cifrar SIEMPRE en local ANTES de subir a Drive
         encrypted_bytes, meta = export_backup_bytes(password=password, include_secrets=include_secrets)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"{BRANDING.app_slug}_{ts}{BRANDING.backup_extension}"
+        filename = str(meta.get("filename") or build_backup_filename(include_secrets))
 
         boundary = f"sitges_{secrets.token_hex(12)}"
-        file_meta = json.dumps({"name": filename, "parents": ["appDataFolder"]}, ensure_ascii=False).encode("utf-8")
+        file_meta = json.dumps(
+            {
+                "name": filename,
+                "parents": ["appDataFolder"],
+                "appProperties": {"includes_secrets": "true" if include_secrets else "false"},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
         body = (
             f"--{boundary}\r\n"
             f"Content-Type: application/json; charset=UTF-8\r\n\r\n"

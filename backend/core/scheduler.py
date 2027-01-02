@@ -969,8 +969,71 @@ class AutomationManager:
             self._emit("stopwatch_updated", self.get_stopwatch_status())
         return deleted
 
+    def _schedule_conditional_solar_rule(self, rule: dict[str, Any]) -> None:
+        loc = config_manager.get_section("location")
+        lat, lon = loc.get("latitude"), loc.get("longitude")
+        if lat is None or lon is None:
+            return
+        cfg = rule.get("trigger_config") or {}
+        event = str(cfg.get("event") or "sunset").lower()
+        if event not in ("sunrise", "sunset"):
+            return
+        offset = timedelta(minutes=int(cfg.get("offset_minutes", 0)))
+        days = cfg.get("days") or []
+        tz_name = loc.get("timezone") or "America/Argentina/Buenos_Aires"
+        tz = ZoneInfo(tz_name)
+        now = datetime.now(tz)
+        key = "sunrise_iso" if event == "sunrise" else "sunset_iso"
+
+        for day_delta in range(0, 8):
+            d = (now + timedelta(days=day_delta)).date()
+            day_abbr = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][d.weekday()]
+            if days and day_abbr not in days:
+                continue
+            times = compute_sun_times(float(lat), float(lon), tz_name, target_date=d)
+            run_dt = datetime.fromisoformat(times[key]) + offset
+            if run_dt > now + timedelta(seconds=5):
+                self._scheduler.add_job(
+                    self._run_conditional_rule_job,
+                    trigger=DateTrigger(run_date=run_dt),
+                    args=[rule["id"]],
+                    id=f"crule_{rule['id']}",
+                    replace_existing=True,
+                )
+                return
+
+    def _run_conditional_rule_job(self, rule_id: str) -> None:
+        try:
+            from backend.core.conditional_rules import conditional_rules_manager
+
+            conditional_rules_manager.execute_rule(rule_id, force=False)
+            # Reprogramar siguiente ocurrencia solar si corresponde
+            rule = conditional_rules_manager.get_rule(rule_id)
+            if rule and rule.get("enabled") and rule.get("trigger_type") == "solar":
+                self._schedule_conditional_solar_rule(rule)
+        except Exception as exc:
+            logger.warning("[rules] error ejecutando regla solar %s: %s", rule_id, exc)
+
+    def _poll_conditional_rules_job(self) -> None:
+        try:
+            from backend.core.conditional_rules import conditional_rules_manager
+
+            conditional_rules_manager.evaluate_weather_and_duration_rules()
+        except Exception as exc:
+            logger.warning("[rules] error en poller de reglas condicionales: %s", exc)
+
+    def _poll_presence_job(self) -> None:
+        try:
+            from backend.core.presence import presence_manager
+
+            res = presence_manager.poll_once()
+            if res.get("transition"):
+                self._emit("presence_state", presence_manager.get_status())
+        except Exception as exc:
+            logger.warning("[presence] error en poller de presencia: %s", exc)
+
     def _refresh_daily_solar_jobs(self) -> None:
-        """Job diario a las 00:01 que recalcula el sol local del nuevo día y reprograma horarios astronómicos activos."""
+        """Job diario a las 00:01 que recalcula el sol local del nuevo día y reprograma horarios y reglas astronómicas."""
         with self._lock:
             solar = self.get_local_sun_times()
             reprogrammed = 0
@@ -978,7 +1041,16 @@ class AutomationManager:
                 if sched["enabled"] and sched["trigger_type"] in ("sunrise", "sunset"):
                     self._schedule_solar_job(sched)
                     reprogrammed += 1
-            logger.info("Refresco solar diario ejecutado: %s horario(s) astronómico(s) reprogramado(s).", reprogrammed)
+            try:
+                from backend.core.conditional_rules import conditional_rules_manager
+
+                for rule in conditional_rules_manager.list_rules():
+                    if rule.get("enabled") and rule.get("trigger_type") == "solar":
+                        self._schedule_conditional_solar_rule(rule)
+                        reprogrammed += 1
+            except Exception as exc:
+                logger.warning("[rules] error refrescando reglas solares diarias: %s", exc)
+            logger.info("Refresco solar diario ejecutado: %s horario(s)/regla(s) astronómico(s) reprogramado(s).", reprogrammed)
             self._emit("solar_updated", {"solar": solar, "reprogrammed": reprogrammed})
 
     def sync_all_jobs(self) -> None:
@@ -1006,6 +1078,27 @@ class AutomationManager:
                 id="schedule_retry_poller",
                 replace_existing=True,
             )
+            self._scheduler.add_job(
+                self._poll_conditional_rules_job,
+                trigger=IntervalTrigger(seconds=60),
+                id="conditional_rules_poller",
+                replace_existing=True,
+            )
+            self._scheduler.add_job(
+                self._poll_presence_job,
+                trigger=IntervalTrigger(seconds=45),
+                id="presence_poller",
+                replace_existing=True,
+            )
+
+            try:
+                from backend.core.conditional_rules import conditional_rules_manager
+
+                for rule in conditional_rules_manager.list_rules():
+                    if rule.get("enabled") and rule.get("trigger_type") == "solar":
+                        self._schedule_conditional_solar_rule(rule)
+            except Exception as exc:
+                logger.warning("[rules] error sincronizando reglas solares: %s", exc)
 
             for sched in self.list_schedules():
                 if not sched["enabled"]:

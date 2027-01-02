@@ -672,6 +672,12 @@ class VoiceEngine:
         self._tts_stop_reason = ""
         self._tts_started_at = time.monotonic()
         self._is_speaking = True
+        try:
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            await radio_ambient_manager.set_ducked(True)
+        except Exception:
+            pass
         print(
             f"[tts-start] source={tts_source} | barge_in_enabled={bool(voice_cfg.get('barge_in_enabled', False))} | "
             f"wake_word={voice_cfg.get('wake_word', 'sitges')!r} | "
@@ -720,6 +726,12 @@ class VoiceEngine:
             return {"ok": False, "engine": "fallback_beep", "error": warn_msg}
         finally:
             self._is_speaking = False
+            try:
+                from backend.core.radio_ambient import radio_ambient_manager
+
+                await radio_ambient_manager.set_ducked(False)
+            except Exception:
+                pass
             tmp_path.unlink(missing_ok=True)
             if emit_overlay and self._state == "speaking":
                 self._set_state(self._passive_state(), emit=False)
@@ -969,9 +981,9 @@ class VoiceEngine:
         self,
         audio_q: "queue.Queue[bytes]",
         manual_stop: threading.Event | None = None,
-        silence_duration_s: float = 1.3,
-        max_recording_s: float = 10.0,
-        no_speech_timeout_s: float = 5.0,
+        silence_duration_s: float = 0.9,
+        max_recording_s: float = 7.5,
+        no_speech_timeout_s: float = 3.5,
     ) -> tuple[bytes, dict[str, Any]]:
         """Captura unificada (wake word y pulsar-para-hablar) con calibración sensible (~300 ms), pre-roll de ~240 ms y corte automático por silencio."""
         vad = None
@@ -1211,10 +1223,14 @@ class VoiceEngine:
                                 latest_cfg.get("barge_in_enabled", False)
                                 and (time.monotonic() - self._tts_started_at) > 0.4
                             ):
+                                logger.info("[vosk] wake=%r action=barge_in", detected_phrase)
                                 self.stop_speaking("wake_word")
                                 self._barge_in_triggered.set()
+                            else:
+                                logger.info("[vosk] wake=%r action=ignored_while_speaking", detected_phrase)
                             continue
 
+                        logger.info("[vosk] wake=%r action=listening", detected_phrase)
                         self._capture_and_process_command(audio_q, source="wake")
                         # Drenar cualquier audio residual dicho durante el TTS para evitar activaciones fantasma
                         while not audio_q.empty():
@@ -1416,12 +1432,14 @@ class VoiceEngine:
                 audio_q.get_nowait()
 
             self._set_state("recording", {"source": source})
+            cfg_max_rec = float(voice_cfg.get("max_recording_seconds", 7.5) or 7.5)
+            max_rec_s = max(3.0, min(15.0, cfg_max_rec))
             pcm, rec_metrics = self._record_command_unified(
                 audio_q,
                 manual_stop=manual_stop,
-                silence_duration_s=1.3,
-                max_recording_s=10.0,
-                no_speech_timeout_s=5.0,
+                silence_duration_s=0.9,
+                max_recording_s=max_rec_s,
+                no_speech_timeout_s=3.5,
             )
 
             # RESTAURAR VOLUMEN MAESTRO ANTES DE TRANSCRIBIR / REPRODUCIR TTS
@@ -1453,6 +1471,15 @@ class VoiceEngine:
 
             self._set_state("thinking", {"transcript": transcript})
             result = self._command_handler(transcript) if self._command_handler else {}
+
+            route_target = str(result.get("provider_label") or result.get("source_layer") or result.get("layer") or "unknown")
+            logger.info(
+                "[stt] audio_s=%.2f transcribe_ms=%s route=%s text=%r",
+                float(rec_metrics.get("record_s") or 0.0),
+                stt_metrics.get("transcribe_ms"),
+                route_target,
+                transcript[:200],
+            )
 
             print(
                 f"[voice-perf] source={source} | active_model_path={stt_metrics.get('active_model_path')} | "

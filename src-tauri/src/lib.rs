@@ -127,6 +127,54 @@ async fn save_backup_dialog(default_name: String, data: Vec<u8>) -> Result<serde
 }
 
 #[tauri::command]
+async fn save_text_file_dialog(
+    title: String,
+    default_name: String,
+    filter_label: String,
+    extension: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    let ext_clean = extension.trim_start_matches('.').to_lowercase();
+    let ext_for_filter = ext_clean.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title(&title)
+            .set_file_name(&default_name);
+        if !ext_for_filter.is_empty() {
+            dlg = dlg.add_filter(&filter_label, &[ext_for_filter.as_str()]);
+        }
+        dlg.save_file()
+    })
+    .await
+    .map_err(|e| format!("Error abriendo diálogo de guardado: {e}"))?;
+
+    let Some(mut path) = picked else {
+        return Ok(serde_json::json!({
+            "saved": false,
+            "cancelled": true
+        }));
+    };
+
+    if !ext_clean.is_empty()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+            != ext_clean
+    {
+        path.set_extension(&ext_clean);
+    }
+
+    fs::write(&path, content.as_bytes()).map_err(|e| format!("No se pudo escribir el archivo: {e}"))?;
+    Ok(serde_json::json!({
+        "saved": true,
+        "cancelled": false,
+        "path": path.to_string_lossy().to_string()
+    }))
+}
+
+#[tauri::command]
 fn get_shell_info() -> serde_json::Value {
     serde_json::json!({
         "app": "Sitges Home",
@@ -401,6 +449,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_shell_info,
             save_backup_dialog,
+            save_text_file_dialog,
             set_voice_overlay,
             update_tray_state
         ])

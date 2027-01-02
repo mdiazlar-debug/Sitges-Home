@@ -5,13 +5,37 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    color-scheme: dark;
+  }
+
   html:not(.overlay-mode),
   body:not(.overlay-mode),
   #root {
     height: 100%;
+    color-scheme: dark;
     background-color: var(--sh-bg-canvas);
     color: var(--sh-text-primary);
     font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  input[type="time"],
+  input[type="date"],
+  input[type="datetime-local"] {
+    color-scheme: dark;
+  }
+
+  input[type="time"]::-webkit-calendar-picker-indicator,
+  input[type="date"]::-webkit-calendar-picker-indicator,
+  input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+    opacity: 0.85;
+  }
+
+  input[type="time"]::-webkit-calendar-picker-indicator:hover,
+  input[type="date"]::-webkit-calendar-picker-indicator:hover,
+  input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
+    opacity: 1;
   }
 
   html.overlay-mode,
@@ -49,4 +73,132 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
+}
+
+/* =========================================================================
+   Fondo climático dinámico GPU-friendly (solo transform / opacity)
+   ========================================================================= */
+@keyframes sh-cloud-drift {
+  0% {
+    transform: translate3d(-6%, 0, 0);
+  }
+  50% {
+    transform: translate3d(6%, 0, 0);
+  }
+  100% {
+    transform: translate3d(-6%, 0, 0);
+  }
+}
+
+@keyframes sh-rain-fall {
+  0% {
+    transform: translate3d(0, -18px, 0);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(-14px, 110px, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes sh-snow-fall {
+  0% {
+    transform: translate3d(0, -12px, 0);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translate3d(12px, 105px, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes sh-wind-gust {
+  0% {
+    transform: translate3d(-30%, 0, 0);
+    opacity: 0;
+  }
+  35% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(125%, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes sh-star-twinkle {
+  0%, 100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@keyframes sh-storm-flash {
+  0%, 92%, 100% {
+    opacity: 0;
+  }
+  94% {
+    opacity: 0.22;
+  }
+  96% {
+    opacity: 0.05;
+  }
+  98% {
+    opacity: 0.16;
+  }
+}
+
+.sh-weather-cloud {
+  animation: sh-cloud-drift 26s ease-in-out infinite;
+  will-change: transform;
+}
+
+.sh-weather-cloud-slow {
+  animation: sh-cloud-drift 38s ease-in-out infinite reverse;
+  will-change: transform;
+}
+
+.sh-weather-rain {
+  animation: sh-rain-fall 1.35s linear infinite;
+  will-change: transform, opacity;
+}
+
+.sh-weather-snow {
+  animation: sh-snow-fall 5.2s linear infinite;
+  will-change: transform, opacity;
+}
+
+.sh-weather-wind {
+  animation: sh-wind-gust 3.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.sh-weather-star {
+  animation: sh-star-twinkle 4.5s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.sh-weather-storm-flash {
+  animation: sh-storm-flash 9s linear infinite;
+  will-change: opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sh-weather-cloud,
+  .sh-weather-cloud-slow,
+  .sh-weather-rain,
+  .sh-weather-snow,
+  .sh-weather-wind,
+  .sh-weather-star,
+  .sh-weather-storm-flash {
+    animation: none !important;
+  }
 }

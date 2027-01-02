@@ -33,6 +33,7 @@ class DisplayConfigRequest(BaseModel):
     tv_monitor_id: str | None = None
     overlay_monitor_id: str | None = None
     overlay_position: Literal["top_center", "bottom_center", "top_right", "bottom_right"] = "top_center"
+    header_weather_bg: bool | None = None
 
 
 class PowerActionRequest(BaseModel):
@@ -124,7 +125,10 @@ def get_monitors() -> dict[str, Any]:
 
 @router.put("/displays")
 def update_displays(payload: DisplayConfigRequest) -> dict[str, Any]:
-    updated = config_manager.update_section("display", payload.model_dump())
+    data = payload.model_dump()
+    if data.get("header_weather_bg") is None:
+        data.pop("header_weather_bg", None)
+    updated = config_manager.update_section("display", data)
     return {
         "display_config": updated,
         "monitors": [m.to_dict() for m in os_adapter.get_monitors()],

@@ -3,9 +3,12 @@ export type NavSection =
   | "apps"
   | "domotica"
   | "scenes"
+  | "presence"
+  | "radio"
   | "voice_ai"
   | "fixtures"
   | "remote"
+  | "share"
   | "settings";
 
 export interface AuthStatus {
@@ -39,6 +42,7 @@ export interface DisplayConfig {
   tv_monitor_id: string | null;
   overlay_monitor_id: string | null;
   overlay_position?: OverlayPosition;
+  header_weather_bg?: boolean;
 }
 
 export interface KeepAwakeStatus {
@@ -318,6 +322,8 @@ export interface NetworkInfo {
   online: boolean;
   net_type: "wifi" | "ethernet" | "offline" | "unknown";
   ssid: string | null;
+  ip?: string | null;
+  remote_port?: number;
 }
 
 export interface SolarInfo {
@@ -471,8 +477,36 @@ export interface StopwatchStatus {
   logs: StopwatchLogItem[];
 }
 
+export interface BackupRestoreSummary {
+  config_restored: boolean;
+  location_configured: boolean;
+  scenes_count: number;
+  schedules_count: number;
+  custom_devices_count: number;
+  apps_count: number;
+  icons_count: number;
+  devices_count: number;
+  secrets_included: boolean;
+  secrets_restored: number;
+  secrets_failed: number;
+  missing_or_warnings: string[];
+}
+
+export interface BackupRestoreResponse {
+  ok: boolean;
+  restored_files: string[];
+  restored_secrets: number;
+  summary?: BackupRestoreSummary;
+  pre_restore_backup?: string;
+  restart_recommended?: boolean;
+  tv_relink_note?: string;
+}
+
 export interface GoogleAuthStatus extends AuthStatus {
   configured: boolean;
+  client_source?: "user" | "embedded" | "none";
+  has_user_override?: boolean;
+  has_embedded_client?: boolean;
   client_id_masked?: string | null;
   login_in_progress?: boolean;
   last_error?: string | null;
@@ -486,6 +520,84 @@ export interface DriveBackupFile {
   created_at?: string;
   modified_at?: string;
   size_bytes: number;
+  includes_secrets?: boolean | null;
+}
+
+export interface TvAppShortcut {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+}
+
+export interface TvRemoteConfig {
+  preset_id: string;
+  enabled_buttons: string[];
+  same_buttons_on_remote: boolean;
+  remote_enabled_buttons: string[];
+  app_shortcuts: TvAppShortcut[];
+  show_numpad_drawer: boolean;
+}
+
+export interface TvButtonCatalogItem {
+  key: string;
+  label: string;
+  group: string;
+}
+
+export interface TvPresetItem {
+  id: string;
+  name: string;
+  description: string;
+  enabled_buttons: string[];
+  show_numpad_drawer: boolean;
+  enable_default_apps: boolean;
+}
+
+export interface TvCatalogResponse {
+  buttons: TvButtonCatalogItem[];
+  numpad_keys: string[];
+  color_keys: string[];
+  presets: TvPresetItem[];
+  default_app_shortcuts: TvAppShortcut[];
+}
+
+export interface ShareSettings {
+  max_file_mb: number;
+  retention_hours: number;
+}
+
+export interface ShareItem {
+  id: string;
+  kind: "text" | "file";
+  text_content: string;
+  detected_url: string | null;
+  original_name: string;
+  mime_type: string;
+  size_bytes: number;
+  preview_kind: "image" | "video" | null;
+  force_attachment: boolean;
+  can_open_tv: boolean;
+  sender_name: string;
+  target_name: string;
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface ShareListResponse {
+  items: ShareItem[];
+  peers: string[];
+  settings: ShareSettings;
+}
+
+export interface LoggingStatus {
+  verbose_logging: boolean;
+  log_path: string;
+  logs_dir: string;
+  size_bytes: number;
+  exists: boolean;
+  max_bytes: number;
+  backup_count: number;
 }
 
 export interface RemoteSessionItem {
@@ -587,4 +699,204 @@ export interface FixtureInfo {
   tools_count: number;
   has_router: boolean;
   error: string | null;
+}
+
+// --- Reglas condicionales locales ---
+export type ConditionalRuleTriggerType = "solar" | "weather" | "duration";
+
+export interface ConditionalRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger_type: ConditionalRuleTriggerType;
+  trigger_config: Record<string, unknown>;
+  conditions: {
+    window_enabled?: boolean;
+    window_start?: string;
+    window_end?: string;
+    only_at_night?: boolean;
+    only_when_home?: boolean;
+  };
+  action: {
+    type?: "device" | "scene" | "tts";
+    provider?: string;
+    device_id?: string;
+    on?: boolean;
+    scene_id?: string;
+    text?: string;
+    tts_text?: string;
+  };
+  last_run_at: string | null;
+  last_result: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+// --- Presencia automática por Wi-Fi ---
+export interface PresenceDevice {
+  id: string;
+  name: string;
+  ip: string;
+  mac: string;
+  enabled: boolean;
+  present: boolean;
+  last_seen_at: string | null;
+  consecutive_hits: number;
+}
+
+export interface PresenceConfig {
+  enabled: boolean;
+  poll_interval_seconds: number;
+  away_after_minutes: number;
+  present_hits_required: number;
+  startup_grace_seconds: number;
+  greeting_enabled: boolean;
+  greeting_text: string;
+  greeting_include_time: boolean;
+  greeting_include_weather: boolean;
+  greeting_check_devices: string[];
+  quiet_hours_enabled: boolean;
+  quiet_start_hhmm: string;
+  quiet_end_hhmm: string;
+  greeting_cooldown_minutes: number;
+  arrive_action: {
+    type: "none" | "scene" | "device";
+    scene_id?: string;
+    provider?: string;
+    device_id?: string;
+    on?: boolean;
+    only_at_night?: boolean;
+  };
+  leave_action: {
+    type: "none" | "scene" | "device";
+    scene_id?: string;
+    provider?: string;
+    device_id?: string;
+    on?: boolean;
+  };
+}
+
+export interface PresenceStatus {
+  state: "home" | "away" | "unknown";
+  state_label: string;
+  last_seen_at: string | null;
+  last_transition_at: string | null;
+  last_greeting_at: string | null;
+  startup_stabilized: boolean;
+  config: PresenceConfig;
+  devices: PresenceDevice[];
+}
+
+// --- Radios en vivo y Sonidos ambiente ---
+export interface AmbientSoundDef {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+}
+
+export interface RadioStation {
+  id: string;
+  name: string;
+  url: string;
+  favorite: boolean;
+  created_at: string;
+  source?: "manual" | "radio_browser" | "m3u_import";
+  station_uuid?: string | null;
+  country_code?: string;
+  tags?: string;
+  codec?: string;
+  bitrate?: number;
+  is_hls?: boolean;
+  favicon_url?: string | null;
+  volume_offset?: number;
+}
+
+export interface RadioBrowserStation {
+  station_uuid: string;
+  name: string;
+  url: string;
+  url_resolved: string;
+  country: string;
+  country_code: string;
+  state: string;
+  tags: string;
+  codec: string;
+  bitrate: number;
+  is_hls: boolean;
+  favicon_url: string | null;
+  votes: number;
+  clickcount: number;
+  already_saved: boolean;
+}
+
+export interface RadioTagItem {
+  name: string;
+  stationcount: number;
+}
+
+export interface RadioPlaybackState {
+  playing: boolean;
+  source_type: "ambient" | "radio" | null;
+  source_id: string | null;
+  title: string;
+  url: string | null;
+  is_hls?: boolean;
+  volume: number;
+  volume_offset?: number;
+  effective_volume: number;
+  ducked: boolean;
+  sleep_timer_active: boolean;
+  sleep_remaining_seconds: number;
+  sleep_total_seconds: number;
+  fade_seconds: number;
+  fading: boolean;
+  pinned_on_dashboard: boolean;
+  ambient_sounds: AmbientSoundDef[];
+}
+
+export interface RadioStatusResponse {
+  state: RadioPlaybackState;
+  stations: RadioStation[];
+}
+
+export type BackupRestoreMode = "merge" | "replace";
+
+export interface BackupRestoreSections {
+  radios: boolean;
+  devices: boolean;
+  apps: boolean;
+  settings: boolean;
+  legacy_scenes: boolean;
+}
+
+export interface BackupPreviewResponse {
+  ok: boolean;
+  meta: {
+    app_name?: string;
+    app_version?: string;
+    schema_version?: number;
+    created_at?: string;
+    includes_secrets?: boolean;
+  };
+  backup_contents: {
+    radios_count: number;
+    devices_count: number;
+    custom_devices_count: number;
+    apps_count: number;
+    icons_count: number;
+    has_config: boolean;
+    location_configured: boolean;
+    has_secrets: boolean;
+    secrets_count: number;
+    legacy_scenes_count: number;
+  };
+  local_preserved: {
+    scenes_count: number;
+    schedules_count: number;
+    timers_count: number;
+    conditional_rules_count: number;
+    presence_devices_count: number;
+    radios_count: number;
+  };
 }

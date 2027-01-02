@@ -74,6 +74,11 @@ if static_remote.is_dir():
         if asset.is_file():
             datas.append((str(asset), str(Path("backend") / "static" / "remote")))
 
+# Incluir cliente OAuth Desktop embebido si existe localmente durante el build (ignorado en Git)
+embedded_oauth = BACKEND_DIR / "oauth_client_embedded.json"
+if embedded_oauth.is_file():
+    datas.append((str(embedded_oauth), "backend"))
+
 # Recolectar librerías con binarios nativos / DLLs / datos internos
 for pkg in (
     "vosk",

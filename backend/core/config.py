@@ -25,6 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tv_monitor_id": None,
         "overlay_monitor_id": None,
         "overlay_position": "top_center",
+        "header_weather_bg": True,
     },
     "keep_awake": {
         "enabled": False,
@@ -55,10 +56,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "host": BRANDING.default_host,
         "port": BRANDING.default_port,
     },
+    "radio": {
+        "pinned_on_dashboard": False,
+    },
     "system": {
         "autostart": False,
         "language": "es",
         "mic_muted": False,
+        "verbose_logging": False,
     },
     "location": {
         "latitude": None,
@@ -76,6 +81,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "whisper_vocab_hints": ["Trilce", "Sitges Home", "Neuquén", "Cipolletti", "Vidbox", "1Tube"],
         "mic_device_index": None,
         "mic_sensitivity_floor": 45.0,
+        "max_recording_seconds": 7.5,
         "whisper_size": "base",
         "stt_cloud_groq_enabled": False,
         "ducking_enabled": True,

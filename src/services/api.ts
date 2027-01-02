@@ -5,6 +5,11 @@ import type {
   AIProviderInfo,
   AIProvidersResponse,
   AuthStatus,
+  BackupPreviewResponse,
+  BackupRestoreMode,
+  BackupRestoreResponse,
+  BackupRestoreSections,
+  ConditionalRule,
   DisplayConfig,
   DriveBackupFile,
   FixtureInfo,
@@ -13,20 +18,34 @@ import type {
   LauncherApp,
   LauncherAppPayload,
   LocationConfig,
+  LoggingStatus,
   MediaSessionInfo,
   MicrophoneInfo,
   MonitorInfo,
   OllamaSuggestion,
+  PresenceConfig,
+  PresenceDevice,
+  PresenceStatus,
+  RadioBrowserStation,
+  RadioPlaybackState,
+  RadioStation,
+  RadioStatusResponse,
+  RadioTagItem,
   RemoteStatus,
   RouterTestResult,
   SceneItem,
   ScheduleItem,
+  ShareItem,
+  ShareListResponse,
+  ShareSettings,
   SolarInfo,
   StopwatchLogItem,
   StopwatchStatus,
   SystemOverview,
   TimerItem,
   TtsVoicesResponse,
+  TvCatalogResponse,
+  TvRemoteConfig,
   VacuumDevice,
   VoiceConfig,
   VoiceModelInfo,
@@ -424,10 +443,16 @@ export const api = {
     }),
 
   // Android TV / TCL
+  getAndroidTvCatalog: () => request<TvCatalogResponse>("/api/fixtures/android_tv/catalog"),
   listAndroidTvs: () => request<{ tvs: Array<Record<string, unknown>> }>("/api/fixtures/android_tv/tvs"),
   createAndroidTv: (payload: Record<string, unknown>) =>
     request<{ tv: Record<string, unknown> }>("/api/fixtures/android_tv/tvs", {
       method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAndroidTvRemoteConfig: (id: string, payload: Partial<TvRemoteConfig>) =>
+    request<{ ok: boolean; tv: Record<string, unknown> }>(`/api/fixtures/android_tv/tvs/${id}/remote-config`, {
+      method: "PUT",
       body: JSON.stringify(payload),
     }),
   deleteAndroidTv: (id: string) =>
@@ -445,6 +470,11 @@ export const api = {
     request<{ ok: boolean; error?: string }>(`/api/fixtures/android_tv/tvs/${id}/key`, {
       method: "POST",
       body: JSON.stringify({ key }),
+    }),
+  androidTvLaunch: (id: string, app_link: string) =>
+    request<{ ok: boolean; error?: string }>(`/api/fixtures/android_tv/tvs/${id}/launch`, {
+      method: "POST",
+      body: JSON.stringify({ app_link }),
     }),
 
   // Wake-on-LAN
@@ -542,17 +572,21 @@ export const api = {
     const filename = match ? match[1] : "sitges-home.sitgesbackup";
     return { blob: await resp.blob(), filename };
   },
-  importBackup: (password: string, data_base64: string, restore_secrets = true) =>
-    request<{
-      ok: boolean;
-      restored_files: string[];
-      restored_secrets: number;
-      pre_restore_backup: string;
-      restart_recommended: boolean;
-      tv_relink_note: string;
-    }>("/api/backup/import", {
+  previewBackup: (password: string, data_base64: string) =>
+    request<BackupPreviewResponse>("/api/backup/preview", {
       method: "POST",
-      body: JSON.stringify({ password, data_base64, restore_secrets }),
+      body: JSON.stringify({ password, data_base64 }),
+    }),
+  importBackup: (
+    password: string,
+    data_base64: string,
+    restore_secrets = true,
+    mode: BackupRestoreMode = "merge",
+    sections?: Partial<BackupRestoreSections>
+  ) =>
+    request<BackupRestoreResponse>("/api/backup/import", {
+      method: "POST",
+      body: JSON.stringify({ password, data_base64, restore_secrets, mode, sections }),
     }),
 
   getGoogleAuthStatus: () => request<GoogleAuthStatus>("/api/auth/google/status"),
@@ -574,10 +608,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ password, include_secrets }),
     }),
-  restoreBackupFromDrive: (file_id: string, password: string) =>
-    request<{ ok: boolean; restored_files: string[]; tv_relink_note: string }>("/api/auth/google/drive/restore", {
+  previewDriveBackup: (file_id: string, password: string) =>
+    request<BackupPreviewResponse>("/api/auth/google/drive/preview", {
       method: "POST",
       body: JSON.stringify({ file_id, password }),
+    }),
+  restoreBackupFromDrive: (
+    file_id: string,
+    password: string,
+    mode: BackupRestoreMode = "merge",
+    sections?: Partial<BackupRestoreSections>
+  ) =>
+    request<BackupRestoreResponse>("/api/auth/google/drive/restore", {
+      method: "POST",
+      body: JSON.stringify({ file_id, password, mode, sections }),
     }),
   deleteDriveBackup: (file_id: string) =>
     request<{ ok: boolean; deleted: string }>(`/api/auth/google/drive/backups/${encodeURIComponent(file_id)}`, {
@@ -604,6 +648,272 @@ export const api = {
   revokeAllRemoteSessions: () =>
     request<{ revoked_count: number; status: RemoteStatus }>("/api/remote/sessions", {
       method: "DELETE",
+    }),
+
+  // LAN Drop (Compartir)
+  listShareItems: (peer?: string) =>
+    request<ShareListResponse>(
+      `/api/share/items${peer ? `?peer=${encodeURIComponent(peer)}` : ""}`
+    ),
+  createShareText: (text: string, sender_name: string, target_name: string) =>
+    request<{ ok: boolean; item: ShareItem }>("/api/share/text", {
+      method: "POST",
+      body: JSON.stringify({ text, sender_name, target_name }),
+    }),
+  uploadShareFile: (
+    file: File,
+    senderName: string,
+    targetName: string,
+    onProgress?: (pct: number) => void
+  ): Promise<{ ok: boolean; item: ShareItem }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${API_BASE}/api/share/upload`);
+      xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+      xhr.setRequestHeader("X-Sender-Name", encodeURIComponent(senderName));
+      xhr.setRequestHeader("X-Target-Name", encodeURIComponent(targetName));
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText || "{}");
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(parsed);
+          } else {
+            reject(new Error(parsed.detail || `Error HTTP ${xhr.status}`));
+          }
+        } catch {
+          reject(new Error(`Error HTTP ${xhr.status}`));
+        }
+      };
+      xhr.onerror = () => reject(new Error("Error de red al subir el archivo."));
+      xhr.send(file);
+    }),
+  getShareFileUrl: (itemId: string, inline = false) =>
+    `${API_BASE}/api/share/files/${encodeURIComponent(itemId)}${inline ? "?inline=1" : ""}`,
+  deleteShareItem: (itemId: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/share/items/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+    }),
+  clearShareItems: () =>
+    request<{ ok: boolean; deleted_count: number }>("/api/share/items", {
+      method: "DELETE",
+    }),
+  updateShareSettings: (payload: Partial<ShareSettings>) =>
+    request<{ ok: boolean; settings: ShareSettings }>("/api/share/settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  openShareItemOnTv: (itemId: string) =>
+    request<{ ok: boolean; url: string }>(`/api/share/items/${encodeURIComponent(itemId)}/open-tv`, {
+      method: "POST",
+    }),
+
+  // Diagnostics / Logging (backend.log)
+  getLoggingStatus: () => request<LoggingStatus>("/api/system/logging"),
+  updateLoggingConfig: (verbose_logging: boolean) =>
+    request<LoggingStatus>("/api/system/logging", {
+      method: "PATCH",
+      body: JSON.stringify({ verbose_logging }),
+    }),
+  clearLogFile: () => request<LoggingStatus>("/api/system/logging/clear", { method: "POST" }),
+  openLogsFolder: () =>
+    request<{ ok: boolean; logs_dir: string; error?: string }>("/api/system/logging/open-folder", {
+      method: "POST",
+    }),
+
+  // Conditional Rules
+  listRules: () => request<{ rules: ConditionalRule[] }>("/api/rules"),
+  createRule: (
+    payload: Omit<ConditionalRule, "id" | "last_run_at" | "last_result" | "last_error" | "created_at">
+  ) =>
+    request<{ ok: boolean; rule: ConditionalRule }>("/api/rules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateRule: (ruleId: string, payload: Partial<ConditionalRule>) =>
+    request<{ ok: boolean; rule: ConditionalRule }>(`/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteRule: (ruleId: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "DELETE",
+    }),
+  testRule: (ruleId: string) =>
+    request<{ ok: boolean; skipped?: boolean; reason?: string; error?: string; result?: unknown }>(
+      `/api/rules/${encodeURIComponent(ruleId)}/test`,
+      { method: "POST" }
+    ),
+
+  // Presence (Wi-Fi)
+  getPresenceStatus: () => request<PresenceStatus>("/api/presence/status"),
+  updatePresenceConfig: (payload: Partial<PresenceConfig>) =>
+    request<{ ok: boolean; config: PresenceConfig; status: PresenceStatus }>("/api/presence/config", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  addPresenceDevice: (payload: { name: string; ip: string; mac: string; enabled?: boolean }) =>
+    request<{ ok: boolean; device: PresenceDevice; status: PresenceStatus }>("/api/presence/devices", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updatePresenceDevice: (deviceId: string, payload: Partial<PresenceDevice>) =>
+    request<{ ok: boolean; device: PresenceDevice; status: PresenceStatus }>(
+      `/api/presence/devices/${encodeURIComponent(deviceId)}`,
+      { method: "PUT", body: JSON.stringify(payload) }
+    ),
+  deletePresenceDevice: (deviceId: string) =>
+    request<{ ok: boolean; deleted: string; status: PresenceStatus }>(
+      `/api/presence/devices/${encodeURIComponent(deviceId)}`,
+      { method: "DELETE" }
+    ),
+  simulatePresenceArrival: () =>
+    request<{ ok: boolean; greeting?: string; spoke?: boolean; error?: string }>(
+      "/api/presence/simulate-arrival",
+      { method: "POST" }
+    ),
+  pollPresenceNow: () =>
+    request<{ ok: boolean; status: PresenceStatus }>("/api/presence/poll", { method: "POST" }),
+
+  // Radio & Ambient Sounds
+  getRadioStatus: () => request<RadioStatusResponse>("/api/radio/status"),
+  createRadioStation: (payload: {
+    name: string;
+    url: string;
+    favorite?: boolean;
+    source?: "manual" | "radio_browser" | "m3u_import";
+    station_uuid?: string | null;
+    country_code?: string;
+    tags?: string;
+    codec?: string;
+    bitrate?: number;
+    is_hls?: boolean;
+    favicon_url?: string | null;
+    volume_offset?: number;
+  }) =>
+    request<{ ok: boolean; station: RadioStation; stations: RadioStation[] }>("/api/radio/stations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateRadioStation: (stationId: string, payload: Partial<RadioStation>) =>
+    request<{ ok: boolean; station: RadioStation; stations: RadioStation[] }>(
+      `/api/radio/stations/${encodeURIComponent(stationId)}`,
+      { method: "PUT", body: JSON.stringify(payload) }
+    ),
+  deleteRadioStation: (stationId: string) =>
+    request<{ ok: boolean; deleted: string; stations: RadioStation[] }>(
+      `/api/radio/stations/${encodeURIComponent(stationId)}`,
+      { method: "DELETE" }
+    ),
+  refreshRadioStation: (stationId: string) =>
+    request<{ ok: boolean; station: RadioStation; stations: RadioStation[] }>(
+      `/api/radio/stations/${encodeURIComponent(stationId)}/refresh`,
+      { method: "POST" }
+    ),
+  importRadioM3u: (text: string) =>
+    request<{
+      ok: boolean;
+      imported_count: number;
+      skipped_duplicates: number;
+      skipped_invalid: number;
+      truncated: boolean;
+      stations: RadioStation[];
+    }>("/api/radio/stations/import-m3u", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  getRadioExportM3uUrl: () => `${API_BASE}/api/radio/stations/export-m3u`,
+  exportRadioM3u: async (): Promise<{ text: string; filename: string }> => {
+    const response = await fetch(`${API_BASE}/api/radio/stations/export-m3u`);
+    if (!response.ok) {
+      throw new Error(`No se pudo exportar la lista (HTTP ${response.status}).`);
+    }
+    const text = await response.text();
+    const disp = response.headers.get("content-disposition") || "";
+    const m = disp.match(/filename="?([^"]+)"?/i);
+    return { text, filename: m?.[1] || "sitges-home-radios.m3u" };
+  },
+  searchRadioBrowser: (params: {
+    q?: string;
+    countrycode?: string;
+    tag?: string;
+    codec?: string;
+    bitrate_min?: number;
+    hidebroken?: boolean;
+    order?: "clickcount" | "votes" | "name";
+    limit?: number;
+    offset?: number;
+    include_hls?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set("q", params.q);
+    if (params.countrycode !== undefined) qs.set("countrycode", params.countrycode);
+    if (params.tag) qs.set("tag", params.tag);
+    if (params.codec) qs.set("codec", params.codec);
+    if (params.bitrate_min) qs.set("bitrate_min", String(params.bitrate_min));
+    if (params.hidebroken !== undefined) qs.set("hidebroken", String(params.hidebroken));
+    if (params.order) qs.set("order", params.order);
+    if (params.limit) qs.set("limit", String(params.limit));
+    if (params.offset) qs.set("offset", String(params.offset));
+    if (params.include_hls !== undefined) qs.set("include_hls", String(params.include_hls));
+    return request<{ ok: boolean; stations: RadioBrowserStation[]; count: number }>(
+      `/api/radio/browser/search?${qs.toString()}`
+    );
+  },
+  getRadioBrowserTags: (q = "", limit = 24) =>
+    request<{ ok: boolean; tags: RadioTagItem[] }>(
+      `/api/radio/browser/tags?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
+  previewRadioStream: (payload: {
+    url: string;
+    title: string;
+    is_hls?: boolean;
+    station_uuid?: string | null;
+  }) =>
+    request<{ ok: boolean; state: RadioPlaybackState }>("/api/radio/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  testRadioStream: (url: string) =>
+    request<{
+      ok: boolean;
+      status_code?: number | null;
+      content_type?: string;
+      is_hls?: boolean;
+      error?: string;
+    }>("/api/radio/stations/test", { method: "POST", body: JSON.stringify({ url }) }),
+  playRadioOrAmbient: (payload: {
+    source_type: "ambient" | "radio";
+    source_id: string;
+    volume?: number;
+    sleep_minutes?: number;
+    fade_seconds?: number;
+  }) =>
+    request<{ ok: boolean; state: RadioPlaybackState }>("/api/radio/play", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  stopRadioOrAmbient: () =>
+    request<{ ok: boolean; state: RadioPlaybackState }>("/api/radio/stop", { method: "POST" }),
+  setRadioVolume: (volume: number) =>
+    request<{ ok: boolean; state: RadioPlaybackState }>("/api/radio/volume", {
+      method: "POST",
+      body: JSON.stringify({ volume }),
+    }),
+  setRadioSleepTimer: (minutes: number, fade_seconds = 60) =>
+    request<{ ok: boolean; state: RadioPlaybackState }>("/api/radio/sleep-timer", {
+      method: "POST",
+      body: JSON.stringify({ minutes, fade_seconds }),
+    }),
+  setRadioPinned: (pinned: boolean) =>
+    request<{ ok: boolean; state: RadioPlaybackState }>("/api/radio/pin", {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
     }),
 
   // System PC

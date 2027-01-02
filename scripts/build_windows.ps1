@@ -1,7 +1,12 @@
 ﻿<#
 .SYNOPSIS
   Build reproducible de Sitges Home v1.0.0 para Windows (Frontend + Backend PyInstaller --onedir + Instalador NSIS Tauri v2).
+  Usá -SkipBackend para omitir PyInstaller y recompilar rápido solo Frontend + Tauri/NSIS.
 #>
+param(
+    [switch]$SkipBackend,
+    [string]$OAuthClientJson = ""
+)
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -23,20 +28,52 @@ $BackendDist = Join-Path $RepoRoot "backend\dist"
 $BackendBuild = Join-Path $RepoRoot "backend\build"
 $ResourceBackend = Join-Path $RepoRoot "src-tauri\resources\backend"
 
-if (Test-Path $ResourceBackend) {
-    Remove-Item -Recurse -Force $ResourceBackend
+if ($SkipBackend) {
+    Write-Host "Omitiendo PyInstaller (-SkipBackend). Reutilizando $ResourceBackend" -ForegroundColor Yellow
+} else {
+    $EmbeddedOAuthPath = Join-Path $RepoRoot "backend\oauth_client_embedded.json"
+    $CreatedTempOAuth = $false
+    if ($OAuthClientJson -and (Test-Path $OAuthClientJson)) {
+        if (-not (Test-Path $EmbeddedOAuthPath)) { $CreatedTempOAuth = $true }
+        Copy-Item -Force $OAuthClientJson $EmbeddedOAuthPath
+        Write-Host "Incluyendo cliente OAuth embebido temporal desde -OAuthClientJson (fuera de Git)." -ForegroundColor Cyan
+    } elseif (Test-Path $EmbeddedOAuthPath) {
+        Write-Host "Incluyendo backend\oauth_client_embedded.json detectado localmente (fuera de Git)." -ForegroundColor Cyan
+    }
+
+    try {
+        if (Test-Path $ResourceBackend) {
+            Remove-Item -Recurse -Force $ResourceBackend
+        }
+        New-Item -ItemType Directory -Force -Path $ResourceBackend | Out-Null
+
+        & $VenvPython -m PyInstaller --noconfirm --clean --distpath $BackendDist --workpath $BackendBuild (Join-Path $RepoRoot "backend\sitges_backend.spec")
+        if ($LASTEXITCODE -ne 0) { throw "Falló PyInstaller" }
+
+        $BuiltDir = Join-Path $BackendDist "sitges-backend"
+        if (-not (Test-Path (Join-Path $BuiltDir "sitges-backend.exe"))) {
+            throw "No se generó sitges-backend.exe en $BuiltDir"
+        }
+
+        Copy-Item -Recurse -Force (Join-Path $BuiltDir "*") $ResourceBackend
+    } finally {
+        if ($CreatedTempOAuth -and (Test-Path $EmbeddedOAuthPath)) {
+            Remove-Item -Force $EmbeddedOAuthPath -ErrorAction SilentlyContinue
+        }
+    }
 }
-New-Item -ItemType Directory -Force -Path $ResourceBackend | Out-Null
 
-& $VenvPython -m PyInstaller --noconfirm --clean --distpath $BackendDist --workpath $BackendBuild (Join-Path $RepoRoot "backend\sitges_backend.spec")
-if ($LASTEXITCODE -ne 0) { throw "Falló PyInstaller" }
-
-$BuiltDir = Join-Path $BackendDist "sitges-backend"
-if (-not (Test-Path (Join-Path $BuiltDir "sitges-backend.exe"))) {
-    throw "No se generó sitges-backend.exe en $BuiltDir"
+# Verificar DLLs críticas del runtime congelado antes de correr Tauri
+foreach ($dll in @("python314.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+    $dllPath = Join-Path $ResourceBackend "_internal\$dll"
+    if (-not (Test-Path $dllPath)) {
+        throw "ABORTADO: Falta DLL crítica en el backend empaquetado: $dllPath"
+    }
 }
-
-Copy-Item -Recurse -Force (Join-Path $BuiltDir "*") $ResourceBackend
+if (-not (Test-Path (Join-Path $ResourceBackend "sitges-backend.exe"))) {
+    throw "ABORTADO: No existe sitges-backend.exe en $ResourceBackend"
+}
+Write-Host "OK: sitges-backend.exe y DLLs críticas (_internal\python314.dll, vcruntime140*.dll) verificadas." -ForegroundColor Green
 
 Write-Host "`n=== [3/4] Auditoría de seguridad en src-tauri\resources\backend ===" -ForegroundColor Cyan
 $ForbiddenFiles = @(

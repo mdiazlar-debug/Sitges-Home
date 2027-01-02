@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Coffee, Info, Monitor, Moon, Power, RefreshCw, ShieldAlert } from "lucide-react";
+import { Coffee, FileText, FolderOpen, Info, Monitor, Moon, Power, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { BackupAccountSection } from "../components/BackupAccountSection";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { BRANDING } from "../config/branding";
-import type { DisplayConfig, MonitorInfo, OverlayPosition, SystemOverview } from "../types/api";
+import type { DisplayConfig, LoggingStatus, MonitorInfo, OverlayPosition, SystemOverview } from "../types/api";
 
 interface SettingsPageProps {
   overview: SystemOverview | null;
@@ -56,6 +56,12 @@ export function SettingsPage({
   const [savingAutoListen, setSavingAutoListen] = useState<boolean>(false);
   const [savingKeepAwake, setSavingKeepAwake] = useState<boolean>(false);
   const [savingDisplays, setSavingDisplays] = useState(false);
+  const [headerWeatherBg, setHeaderWeatherBg] = useState<boolean>(
+    overview?.display_config?.header_weather_bg !== false
+  );
+  const [savingWeatherBg, setSavingWeatherBg] = useState(false);
+  const [logStatus, setLogStatus] = useState<LoggingStatus | null>(null);
+  const [savingVerboseLog, setSavingVerboseLog] = useState(false);
   const initializedDisplaysRef = useRef(false);
 
   const savedControl = overview?.display_config.control_monitor_id ?? "";
@@ -87,22 +93,83 @@ export function SettingsPage({
   }, [overview?.display_config, overview?.location, savedControl, savedTv, savedOverlay, savedPos]);
 
   useEffect(() => {
+    if (typeof overview?.display_config?.header_weather_bg === "boolean") {
+      setHeaderWeatherBg(overview.display_config.header_weather_bg);
+    }
+  }, [overview?.display_config?.header_weather_bg]);
+
+  const handleToggleHeaderWeatherBg = async (next: boolean) => {
+    if (savingWeatherBg) return;
+    const prev = headerWeatherBg;
+    setSavingWeatherBg(true);
+    try {
+      await onSaveDisplays({
+        control_monitor_id: savedControl || null,
+        tv_monitor_id: savedTv || null,
+        overlay_monitor_id: savedOverlay || null,
+        overlay_position: savedPos,
+        header_weather_bg: next,
+      });
+      setHeaderWeatherBg(next);
+      onNotice(
+        next
+          ? "Guardado · Fondo climático en encabezado activado."
+          : "Guardado · Fondo climático en encabezado desactivado."
+      );
+    } catch (err) {
+      setHeaderWeatherBg(prev);
+      onNotice(err instanceof Error ? err.message : "No se pudo guardar la preferencia visual.");
+    } finally {
+      setSavingWeatherBg(false);
+    }
+  };
+
+  useEffect(() => {
     if (overview?.voice?.config && typeof overview.voice.config.voice_auto_listen_on_start === "boolean") {
       setAutoListen(overview.voice.config.voice_auto_listen_on_start);
     }
   }, [overview?.voice?.config?.voice_auto_listen_on_start]);
 
   useEffect(() => {
-    void import("../services/api").then(({ api }) =>
+    void import("../services/api").then(({ api }) => {
       api
         .getConfig()
         .then((res) => {
           const v = (res.config?.voice as Record<string, unknown> | undefined)?.voice_auto_listen_on_start;
           if (typeof v === "boolean") setAutoListen(v);
         })
-        .catch(() => {})
-    );
+        .catch(() => {});
+      api
+        .getLoggingStatus()
+        .then((st) => setLogStatus(st))
+        .catch(() => {});
+    });
   }, []);
+
+  const formatLogBytes = (b: number) => {
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const handleToggleVerboseLog = async (next: boolean) => {
+    if (savingVerboseLog) return;
+    setSavingVerboseLog(true);
+    try {
+      const { api } = await import("../services/api");
+      const st = await api.updateLoggingConfig(next);
+      setLogStatus(st);
+      onNotice(
+        st.verbose_logging
+          ? "Guardado · Registro detallado activado en backend.log."
+          : "Guardado · Registro detallado desactivado (solo errores y arranque)."
+      );
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "No se pudo cambiar el nivel de log.");
+    } finally {
+      setSavingVerboseLog(false);
+    }
+  };
 
   const handleToggleAutoListen = async (next: boolean) => {
     if (savingAutoListen) return;
@@ -342,6 +409,21 @@ export function SettingsPage({
               <option value="bottom_right">Abajo a la derecha</option>
             </select>
           </div>
+        </div>
+
+        <div className="mt-4 flex items-center justify-between gap-4 rounded-xl border border-border bg-canvas/60 px-4 py-3">
+          <div>
+            <p className="text-sm font-medium text-text-primary">Fondo climático en encabezado</p>
+            <p className="text-xs text-text-muted">
+              Muestra un fondo animado liviano acorde al clima actual (Open-Meteo) respetando contraste y reducción de movimiento.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={headerWeatherBg}
+            disabled={savingWeatherBg}
+            ariaLabel="Fondo climático en encabezado"
+            onChange={handleToggleHeaderWeatherBg}
+          />
         </div>
 
         <div className="mt-4 flex flex-wrap justify-end gap-2.5">
@@ -609,6 +691,69 @@ export function SettingsPage({
 
       {/* Respaldo cifrado (.sitgesbackup) y Cuenta Google Drive (opcional) */}
       <BackupAccountSection onNotice={onNotice} onRefreshGlobal={onRefreshMonitors} />
+
+      {/* Diagnóstico y registro en backend.log */}
+      <section className="rounded-2xl border border-border bg-surface p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-base font-semibold text-text-primary">
+            <FileText className="h-4 w-4 text-accent" />
+            <span>Diagnóstico y registro</span>
+            {logStatus?.verbose_logging && (
+              <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                Log activo
+              </span>
+            )}
+          </div>
+          <span className="text-xs text-text-muted">
+            backend.log: <strong className="text-text-secondary">{formatLogBytes(logStatus?.size_bytes ?? 0)}</strong>
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-canvas/70 px-4 py-3">
+          <div>
+            <p className="text-sm font-medium text-text-primary">
+              Registro detallado en backend.log
+            </p>
+            <p className="text-xs text-text-muted">
+              Apagado (recomendado) guarda únicamente el arranque y errores/advertencias. Encendido registra eventos [vosk], [stt] y [tv] con rotación automática (2 MB × 2).
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={Boolean(logStatus?.verbose_logging)}
+            disabled={savingVerboseLog}
+            onChange={(next) => void handleToggleVerboseLog(next)}
+            ariaLabel="Registro detallado en backend.log"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              const { api } = await import("../services/api");
+              const res = await api.openLogsFolder();
+              if (!res.ok) onNotice(res.error || "No se pudo abrir la carpeta de logs.");
+            }}
+            className="flex items-center gap-1.5 rounded-xl border border-border bg-canvas px-3.5 py-2 text-xs font-medium text-text-secondary hover:border-accent/60 hover:text-text-primary"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>Abrir carpeta de logs</span>
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              const { api } = await import("../services/api");
+              const st = await api.clearLogFile();
+              setLogStatus(st);
+              onNotice("Archivo backend.log vaciado.");
+            }}
+            className="flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Vaciar log</span>
+          </button>
+        </div>
+      </section>
 
       {/* Información de la aplicación */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface/70 px-5 py-4 text-xs text-text-muted">

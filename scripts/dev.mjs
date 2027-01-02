@@ -133,6 +133,8 @@ startProcess("backend FastAPI", pythonBin, [
   "--port",
   "8765",
   "--reload",
+  "--reload-dir",
+  "backend",
 ]);
 
 // 2. Frontend Vite o Tauri dev (proceso principal: al cerrarse, mata todo el árbol)

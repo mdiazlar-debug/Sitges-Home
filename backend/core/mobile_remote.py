@@ -30,7 +30,7 @@ from typing import Any
 import qrcode
 import qrcode.image.svg
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Cookie, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -44,23 +44,118 @@ logger = logging.getLogger("sitges_home.mobile_remote")
 PIN_TTL_SECONDS = 300  # 5 minutos
 MAX_PIN_FAILURES = 5
 LOCKOUT_SECONDS = 300  # 5 minutos
+REMOTE_COOKIE_NAME = "sitges_remote_session"
 
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def detect_lan_ips() -> list[str]:
-    """Detecta IPs IPv4 locales priorizando la ruta por defecto (Wi-Fi / Ethernet) y evitando loopback/APIPA."""
-    found: list[str] = []
+VIRTUAL_ADAPTER_KEYWORDS = (
+    "warp",
+    "cloudflare",
+    "wsl",
+    "hyper-v",
+    "vethernet",
+    "docker",
+    "virtualbox",
+    "vbox",
+    "vmware",
+    "tap",
+    "tun",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "vpn",
+    "loopback",
+    "bluetooth",
+)
 
-    # 1. IP de salida por defecto (más confiable en Windows)
+
+def _is_virtual_or_vpn_ip(ip: str, adapter_name: str = "") -> bool:
+    low_name = adapter_name.lower()
+    if low_name and any(kw in low_name for kw in VIRTUAL_ADAPTER_KEYWORDS):
+        return True
+    # Cloudflare WARP (172.16.0.2), VirtualBox Host-Only (192.168.56.*), Windows ICS (192.168.137.*), CGNAT/Tailscale (100.64/10)
+    if ip == "172.16.0.2" or ip.startswith("192.168.56.") or ip.startswith("192.168.137."):
+        return True
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def rank_lan_ips(
+    ips: list[str],
+    primary_ip: str | None = None,
+    adapter_names: dict[str, str] | None = None,
+) -> list[str]:
+    """Ordena IPs LAN priorizando interfaces físicas (192.168.* -> 10.*) sobre VPN/WARP/virtuales (172.16.*)."""
+    names = adapter_names or {}
+    unique = list(dict.fromkeys(ip for ip in ips if ip and not ip.startswith(("127.", "169.254."))))
+
+    def _key(ip: str) -> tuple[int, int, str]:
+        is_virt = _is_virtual_or_vpn_ip(ip, names.get(ip, ""))
+        is_primary = 0 if (primary_ip and ip == primary_ip) else 1
+        if is_virt:
+            return (3, is_primary, ip)
+        if ip.startswith("192.168."):
+            return (0, is_primary, ip)
+        if ip.startswith("10."):
+            return (1, is_primary, ip)
+        # 172.16.0.0/12 (frecuente en WSL/Hyper-V/Docker/WARP) siempre debajo de 192.168.* y 10.*
+        return (2, is_primary, ip)
+
+    return sorted(unique, key=_key)
+
+
+def _get_windows_adapter_names_by_ip() -> dict[str, str]:
+    """Obtiene mapa {ip: nombre_adaptador} en Windows sin abrir ventana de consola."""
+    if sys.platform != "win32":
+        return {}
+    try:
+        import subprocess
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["ipconfig"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            creationflags=flags,
+            errors="replace",
+        )
+        mapping: dict[str, str] = {}
+        current_adapter = ""
+        for line in proc.stdout.splitlines():
+            stripped = line.strip()
+            if line and not line[0].isspace() and stripped.endswith(":"):
+                current_adapter = stripped.rstrip(":")
+            elif "IPv4" in stripped and ":" in stripped:
+                ip_part = stripped.split(":", 1)[1].strip().split("(")[0].strip()
+                if ip_part:
+                    mapping[ip_part] = current_adapter
+        return mapping
+    except Exception:
+        return {}
+
+
+def detect_lan_ips() -> list[str]:
+    """Detecta IPs IPv4 locales priorizando LAN física (192.168.*, 10.*) sobre VPN/WARP/virtuales."""
+    found: list[str] = []
+    primary_ip: str | None = None
+
+    # 1. IP de salida por defecto (solo como desempate dentro del mismo nivel; no gana a 192.168.* si es WARP)
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.connect(("8.8.8.8", 80))
             primary = sock.getsockname()[0]
             if primary and not primary.startswith(("127.", "169.254.")):
+                primary_ip = primary
                 found.append(primary)
         finally:
             sock.close()
@@ -82,14 +177,17 @@ def detect_lan_ips() -> list[str]:
     except Exception:
         pass
 
-    # Ordenar: 192.168.* y 10.* primero, 172.16-31.* (frecuente en WSL/Hyper-V/Docker) después
-    def _rank(ip: str) -> tuple[int, int]:
-        is_primary = 0 if (found and ip == found[0]) else 1
-        if ip.startswith("192.168.") or ip.startswith("10."):
-            return (is_primary, 0)
-        return (is_primary, 1)
+    # 3. En Windows, complementar con ipconfig para conocer nombres de adaptadores (WARP, WSL, Hyper-V, Wi-Fi)
+    adapter_names = _get_windows_adapter_names_by_ip()
+    for ip in adapter_names.keys():
+        if ip not in found and not ip.startswith(("127.", "169.254.")):
+            try:
+                if ipaddress.ip_address(ip).is_private:
+                    found.append(ip)
+            except ValueError:
+                pass
 
-    return sorted(found, key=_rank)
+    return rank_lan_ips(found, primary_ip=primary_ip, adapter_names=adapter_names)
 
 
 def generate_qr_svg(url: str) -> str:
@@ -138,9 +236,24 @@ MOBILE_REMOTE_HTML = """<!doctype html>
   <title>Sitges Home · Remoto</title>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0B1220; --surface: #0F172A; --border: #1E293B;
       --accent: #0EA5E9; --active: #10B981; --danger: #F43F5E;
       --text: #F8FAFC; --muted: #94A3B8;
+    }
+    input[type="time"], input[type="date"], input[type="datetime-local"] {
+      color-scheme: dark;
+    }
+    input[type="time"]::-webkit-calendar-picker-indicator,
+    input[type="date"]::-webkit-calendar-picker-indicator,
+    input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+      cursor: pointer;
+      opacity: 0.85;
+    }
+    input[type="time"]::-webkit-calendar-picker-indicator:hover,
+    input[type="date"]::-webkit-calendar-picker-indicator:hover,
+    input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
+      opacity: 1;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body { margin: 0; background: var(--bg); color: var(--text); font-family: Inter, system-ui, -apple-system, sans-serif; padding: 14px; }
@@ -222,6 +335,8 @@ MOBILE_REMOTE_HTML = """<!doctype html>
         <div class="tab active" data-t="tv" onclick="switchTab('tv')">TV</div>
         <div class="tab" data-t="domotics" onclick="switchTab('domotics')">Domótica</div>
         <div class="tab" data-t="scenes" onclick="switchTab('scenes')">Escenas</div>
+        <div class="tab" data-t="radio" onclick="switchTab('radio')">Radios</div>
+        <div class="tab" data-t="share" onclick="switchTab('share')">Compartir</div>
         <div class="tab" data-t="pc" onclick="switchTab('pc')">Apps / PC</div>
       </div>
 
@@ -229,6 +344,8 @@ MOBILE_REMOTE_HTML = """<!doctype html>
       <div id="tab-advanced" class="card hidden"></div>
       <div id="tab-domotics" class="card hidden"></div>
       <div id="tab-scenes" class="card hidden"></div>
+      <div id="tab-radio" class="card hidden"></div>
+      <div id="tab-share" class="card hidden"></div>
       <div id="tab-pc" class="card hidden"></div>
     </div>
   </div>
@@ -236,7 +353,11 @@ MOBILE_REMOTE_HTML = """<!doctype html>
 
   <script>
     const TOKEN_KEY = 'sitges_remote_token';
+    const SHARE_NAME_KEY = 'sitges_share_device_name';
     let state = null;
+    let shareState = { items: [], peers: ['Todos'], settings: { max_file_mb: 500, retention_hours: 24 } };
+    let lastShareIds = new Set();
+    let shareTarget = 'Todos';
     let selectedTvId = null;
     let activeTab = 'tv';
     let activeAdvancedId = null;
@@ -283,11 +404,13 @@ MOBILE_REMOTE_HTML = """<!doctype html>
           : (el.dataset.t === t);
         el.classList.toggle('active', match);
       });
-      ['tv','advanced','domotics','scenes','pc'].forEach(k => {
+      ['tv','advanced','domotics','scenes','radio','share','pc'].forEach(k => {
         const el = document.getElementById('tab-' + k);
         if (el) el.classList.toggle('hidden', k !== t);
       });
       if (t === 'advanced') renderAdvancedPanel();
+      if (t === 'radio') refreshRadio();
+      if (t === 'share') refreshShare(false);
     }
 
     async function submitPair() {
@@ -358,6 +481,8 @@ MOBILE_REMOTE_HTML = """<!doctype html>
         ${advTabsHtml}
         <div class="tab ${activeTab==='domotics'?'active':''}" data-t="domotics" onclick="switchTab('domotics')">Domótica</div>
         <div class="tab ${activeTab==='scenes'?'active':''}" data-t="scenes" onclick="switchTab('scenes')">Escenas</div>
+        <div class="tab ${activeTab==='radio'?'active':''}" data-t="radio" onclick="switchTab('radio')">Radios</div>
+        <div class="tab ${activeTab==='share'?'active':''}" data-t="share" onclick="switchTab('share')">Compartir</div>
         <div class="tab ${activeTab==='pc'?'active':''}" data-t="pc" onclick="switchTab('pc')">Apps / PC</div>
       `;
       if (activeTab === 'advanced' && !advs.some(d => d.id === activeAdvancedId)) {
@@ -461,6 +586,8 @@ MOBILE_REMOTE_HTML = """<!doctype html>
       }
     }
 
+    let numpadOpen = false;
+
     function renderTv() {
       const box = document.getElementById('tab-tv');
       const tvs = state.tvs || [];
@@ -469,11 +596,47 @@ MOBILE_REMOTE_HTML = """<!doctype html>
         return;
       }
       if (!selectedTvId || !tvs.some(t => t.id === selectedTvId)) selectedTvId = tvs[0].id;
+      const tv = tvs.find(t => t.id === selectedTvId) || tvs[0];
       const opts = tvs.map(t => `<option value="${t.id}" ${t.id===selectedTvId?'selected':''}>${t.name}</option>`).join('');
+      const extraBtns = tv.remote_buttons || ['VOLUME_MUTE'];
+      const labels = state.tv_button_labels || {};
+      const shortcuts = tv.app_shortcuts || [];
+
+      const extraHtml = extraBtns.length
+        ? `<div class="grid2" style="margin-top:8px">${extraBtns.map(k =>
+            `<button class="btn" onclick="tvKey('${k}')">${labels[k] || k}</button>`
+          ).join('')}</div>`
+        : '';
+
+      const numpadToggle = tv.show_numpad_drawer
+        ? `<button class="btn" style="width:100%;margin-top:8px" onclick="numpadOpen=!numpadOpen;renderTv()">${numpadOpen ? 'Ocultar 123 y Colores' : '123 · Colores'}</button>`
+        : '';
+
+      const numpadPanel = (tv.show_numpad_drawer && numpadOpen)
+        ? `<div style="margin-top:8px;padding:10px;border:1px solid #1E293B;border-radius:12px;background:#0B1220">
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px">
+              ${['1','2','3','4','5','6','7','8','9'].map(n => `<button class="btn" onclick="tvKey('${n}')">${n}</button>`).join('')}
+              <div></div><button class="btn" onclick="tvKey('0')">0</button><div></div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">
+              <button class="btn" style="background:#991B1B;border-color:#EF4444" onclick="tvKey('PROG_RED')">●</button>
+              <button class="btn" style="background:#166534;border-color:#22C55E" onclick="tvKey('PROG_GREEN')">●</button>
+              <button class="btn" style="background:#854D0E;border-color:#EAB308" onclick="tvKey('PROG_YELLOW')">●</button>
+              <button class="btn" style="background:#1E40AF;border-color:#3B82F6" onclick="tvKey('PROG_BLUE')">●</button>
+            </div>
+          </div>`
+        : '';
+
+      const appsHtml = shortcuts.length
+        ? `<div style="margin-top:12px"><div class="muted" style="margin-bottom:6px">Atajos de apps</div><div class="grid2">${shortcuts.map(a =>
+            `<button class="btn btn-accent" style="background:#0F172A;color:#38BDF8;border-color:#0EA5E9" onclick='tvLaunch(${JSON.stringify(a.url)}, ${JSON.stringify(a.name)})'>${a.name}</button>`
+          ).join('')}</div></div>`
+        : '';
+
       box.innerHTML = `
         <div class="row" style="margin-bottom:12px">
           <h2 style="margin:0">Smart TV</h2>
-          <select class="input" style="width:auto;padding:6px 10px;font-size:12px" onchange="selectedTvId=this.value">${opts}</select>
+          <select class="input" style="width:auto;padding:6px 10px;font-size:12px" onchange="selectedTvId=this.value;renderTv()">${opts}</select>
         </div>
         <div class="dpad">
           <div></div><button class="btn" onclick="tvKey('DPAD_UP')">↑</button><div></div>
@@ -484,14 +647,28 @@ MOBILE_REMOTE_HTML = """<!doctype html>
         </div>
         <div class="grid2" style="margin-bottom:8px">
           <button class="btn btn-off" onclick="tvKey('POWER')">Encender / Apagar</button>
-          <button class="btn" onclick="tvKey('MEDIA_PLAY_PAUSE')">Play / Pausa</button>
+          <button class="btn" onclick="tvKey('BACK')">Atrás</button>
           <button class="btn" onclick="tvKey('VOLUME_DOWN')">Vol −</button>
           <button class="btn" onclick="tvKey('VOLUME_UP')">Vol +</button>
-          <button class="btn" onclick="tvKey('BACK')">Atrás</button>
-          <button class="btn" onclick="tvKey('HOME')">Inicio</button>
+          <button class="btn" style="grid-column:span 2" onclick="tvKey('HOME')">Inicio (Home)</button>
         </div>
-        <button class="btn" style="width:100%" onclick="tvKey('MUTE')">Silenciar TV (Mute)</button>
+        ${extraHtml}
+        ${numpadToggle}
+        ${numpadPanel}
+        ${appsHtml}
       `;
+    }
+
+    async function tvLaunch(url, name) {
+      if (!selectedTvId) return;
+      try {
+        const res = await apiFetch('/remote/api/tv/' + encodeURIComponent(selectedTvId) + '/launch', {
+          method: 'POST',
+          body: JSON.stringify({ app_link: url })
+        });
+        if (res.ok === false) throw new Error(res.error || 'No se pudo abrir la app');
+        toast('Abriendo ' + name + ' en TV');
+      } catch (e) { toast(e.message); }
     }
 
     function renderDomotics() {
@@ -607,12 +784,480 @@ MOBILE_REMOTE_HTML = """<!doctype html>
       } catch (e) { toast(e.message); }
     }
 
+    function getShareDeviceName() {
+      return (localStorage.getItem(SHARE_NAME_KEY) || '').trim() || 'Celular';
+    }
+
+    function copyTextFallback(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => toast('Copiado')).catch(() => _execCopy(text));
+      } else {
+        _execCopy(text);
+      }
+    }
+    function _execCopy(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        document.execCommand('copy');
+        toast('Copiado');
+      } catch {
+        toast('No se pudo copiar automáticamente');
+      }
+      ta.remove();
+    }
+
+    function fmtSize(b) {
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      return (b / 1048576).toFixed(2) + ' MB';
+    }
+
+    async function refreshShare(silent = true) {
+      if (!localStorage.getItem(TOKEN_KEY)) return;
+      try {
+        const me = getShareDeviceName();
+        const res = await apiFetch('/remote/api/share/items?peer=' + encodeURIComponent(me));
+        const items = res.items || [];
+        if (lastShareIds.size > 0) {
+          for (const it of items) {
+            if (!lastShareIds.has(it.id) && it.sender_name !== me && (it.target_name === me || it.target_name === 'Todos')) {
+              const label = it.kind === 'file' ? it.original_name : 'una nota';
+              toast(it.sender_name + ' compartió ' + label);
+              break;
+            }
+          }
+        }
+        lastShareIds = new Set(items.map(i => i.id));
+        shareState = res;
+        renderShare();
+      } catch (e) {
+        if (!silent) toast(e.message);
+      }
+    }
+
+    function renderShare() {
+      const box = document.getElementById('tab-share');
+      if (!box) return;
+      const me = getShareDeviceName();
+      const peers = shareState.peers || ['Todos'];
+      const peerOpts = peers.map(p => `<option value="${p}" ${p===shareTarget?'selected':''}>${p}</option>`).join('');
+      const items = shareState.items || [];
+      const itemsHtml = items.length ? items.map(it => {
+        const isForMe = it.target_name && it.target_name !== 'Todos' && it.target_name.toLowerCase() === me.toLowerCase();
+        const badge = `<span class="muted" style="${isForMe?'color:#10B981;font-weight:700':''}">${it.sender_name} → ${it.target_name}</span>`;
+        let body = '';
+        if (it.kind === 'text') {
+          body = `<div style="margin:6px 0;white-space:pre-wrap;word-break:break-word;font-size:13px">${it.text_content.replace(/</g,'&lt;')}</div>`;
+        } else {
+          const urlInline = '/remote/api/share/files/' + encodeURIComponent(it.id) + '?inline=1';
+          const preview = it.preview_kind === 'image'
+            ? `<img src="${urlInline}" alt="" style="max-width:100%;max-height:220px;border-radius:10px;margin:8px 0;object-fit:contain;background:#0B1220" />`
+            : it.preview_kind === 'video'
+              ? `<video src="${urlInline}" controls playsinline preload="metadata" style="width:100%;max-height:240px;border-radius:10px;margin:8px 0;background:#000"></video>`
+              : '';
+          body = `<div style="font-weight:600;margin-top:4px;word-break:break-all">${it.original_name.replace(/</g,'&lt;')} <span class="muted">(${fmtSize(it.size_bytes)})</span></div>${preview}`;
+        }
+        const actions = [];
+        if (it.kind === 'text') {
+          actions.push(`<button class="btn" style="padding:7px 10px;font-size:12px" onclick='copyTextFallback(${JSON.stringify(it.text_content)})'>Copiar</button>`);
+        } else {
+          actions.push(`<a class="btn" style="padding:7px 10px;font-size:12px;text-decoration:none" href="/remote/api/share/files/${encodeURIComponent(it.id)}">Descargar</a>`);
+        }
+        if (it.can_open_tv) {
+          actions.push(`<button class="btn btn-accent" style="padding:7px 10px;font-size:12px" onclick="shareOpenTv('${it.id}')">Abrir en TV</button>`);
+        }
+        actions.push(`<button class="btn btn-off" style="padding:7px 10px;font-size:12px" onclick="shareDelete('${it.id}')">Borrar</button>`);
+        return `<div style="border:1px solid ${isForMe?'#10B981':'#1E293B'};border-radius:12px;padding:12px;margin-top:10px;background:#0B1220">
+          <div class="row">${badge}</div>
+          ${body}
+          <div class="row" style="justify-content:flex-start;flex-wrap:wrap;margin-top:8px">${actions.join('')}</div>
+        </div>`;
+      }).join('') : '<p class="muted" style="margin-top:10px">Todavía no hay archivos ni notas compartidas.</p>';
+
+      box.innerHTML = `
+        <div class="row" style="margin-bottom:10px">
+          <h2 style="margin:0">Compartir (LAN Drop)</h2>
+          <div class="row">
+            <button class="btn" style="padding:6px 10px;font-size:12px" onclick="refreshShare(false)">↻</button>
+            <button class="btn btn-off" style="padding:6px 10px;font-size:12px" onclick="shareClearAll()">Vaciar</button>
+          </div>
+        </div>
+        <div class="grid2" style="margin-bottom:8px">
+          <div>
+            <label class="muted">Mi dispositivo</label>
+            <input id="shareDevName" class="input" style="margin-top:4px;padding:8px" value="${me.replace(/"/g,'&quot;')}" onchange="localStorage.setItem(SHARE_NAME_KEY, this.value.trim() || 'Celular');refreshShare(true)" />
+          </div>
+          <div>
+            <label class="muted">Para</label>
+            <select class="input" style="margin-top:4px;padding:8px" onchange="shareTarget=this.value">${peerOpts}</select>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <input id="shareTextInput" class="input" placeholder="Pegá texto o enlace para compartir..." onkeydown="if(event.key==='Enter')shareSendText()" />
+          <button class="btn btn-accent" style="padding:10px 14px;flex-shrink:0" onclick="shareSendText()">Enviar</button>
+        </div>
+        <div id="shareDropZone"
+          onclick="document.getElementById('shareFileInput').click()"
+          ondragenter="shareDragEnter(event)"
+          ondragover="shareDragOver(event)"
+          ondragleave="shareDragLeave(event)"
+          ondrop="shareDrop(event)"
+          style="border:2px dashed #334155;border-radius:14px;padding:18px 14px;text-align:center;margin-bottom:8px;background:#0B1220;cursor:pointer;transition:border-color .15s,background .15s">
+          <input id="shareFileInput" type="file" style="display:none" onchange="shareUploadSelected(this.files);this.value=''" />
+          <div style="pointer-events:none;font-size:13px;font-weight:600;color:#E2E8F0">Tocá para elegir o arrastrá y soltá un archivo</div>
+          <div style="pointer-events:none;font-size:11px;color:#94A3B8;margin-top:4px">Fotos, videos o archivos (también podés pegar con Ctrl+V)</div>
+          <div id="shareProgressWrap" class="hidden" style="pointer-events:none;margin-top:10px;height:8px;background:#1E293B;border-radius:999px;overflow:hidden">
+            <div id="shareProgressBar" style="height:100%;width:0%;background:#10B981;transition:width .15s"></div>
+          </div>
+        </div>
+        ${itemsHtml}
+      `;
+    }
+
+    async function shareSendText() {
+      const inp = document.getElementById('shareTextInput');
+      const text = inp ? inp.value.trim() : '';
+      if (!text) return;
+      try {
+        await apiFetch('/remote/api/share/text', {
+          method: 'POST',
+          body: JSON.stringify({ text, sender_name: getShareDeviceName(), target_name: shareTarget })
+        });
+        if (inp) inp.value = '';
+        await refreshShare(true);
+        toast('Texto compartido');
+      } catch (e) { toast(e.message); }
+    }
+
+    function shareUploadSelected(files) {
+      if (!files || !files.length) return;
+      const file = files[0];
+      const token = localStorage.getItem(TOKEN_KEY) || '';
+      const wrap = document.getElementById('shareProgressWrap');
+      const bar = document.getElementById('shareProgressBar');
+      if (wrap) wrap.classList.remove('hidden');
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/remote/api/share/upload');
+      if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      xhr.setRequestHeader('X-Sender-Name', encodeURIComponent(getShareDeviceName()));
+      xhr.setRequestHeader('X-Target-Name', encodeURIComponent(shareTarget));
+      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && bar) bar.style.width = Math.round((ev.loaded / ev.total) * 100) + '%';
+      };
+      xhr.onload = async () => {
+        if (wrap) wrap.classList.add('hidden');
+        if (bar) bar.style.width = '0%';
+        if (xhr.status >= 200 && xhr.status < 300) {
+          toast('Archivo compartido');
+          await refreshShare(true);
+        } else {
+          try { const j = JSON.parse(xhr.responseText); toast(j.detail || 'Error subiendo archivo'); }
+          catch { toast('Error HTTP ' + xhr.status); }
+        }
+      };
+      xhr.onerror = () => {
+        if (wrap) wrap.classList.add('hidden');
+        toast('Error de red al subir archivo');
+      };
+      xhr.send(file);
+    }
+
+    async function shareDelete(id) {
+      try { await apiFetch('/remote/api/share/items/' + encodeURIComponent(id), { method: 'DELETE' }); await refreshShare(true); }
+      catch (e) { toast(e.message); }
+    }
+
+    async function shareClearAll() {
+      try { await apiFetch('/remote/api/share/items', { method: 'DELETE' }); await refreshShare(true); toast('Compartidos vaciados'); }
+      catch (e) { toast(e.message); }
+    }
+
+    let shareDragCounter = 0;
+    function _setDropStyle(active) {
+      const dz = document.getElementById('shareDropZone');
+      if (!dz) return;
+      dz.style.borderColor = active ? '#0EA5E9' : '#334155';
+      dz.style.background = active ? 'rgba(14,165,233,0.12)' : '#0B1220';
+    }
+    function shareDragEnter(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      shareDragCounter += 1;
+      _setDropStyle(true);
+    }
+    function shareDragOver(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    }
+    function shareDragLeave(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      shareDragCounter = Math.max(0, shareDragCounter - 1);
+      if (shareDragCounter === 0) _setDropStyle(false);
+    }
+    function shareDrop(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      shareDragCounter = 0;
+      _setDropStyle(false);
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        shareUploadSelected(e.dataTransfer.files);
+      }
+    }
+
+    window.addEventListener('dragover', (e) => { if (activeTab === 'share') e.preventDefault(); });
+    window.addEventListener('drop', (e) => { if (activeTab === 'share') e.preventDefault(); });
+    window.addEventListener('paste', (e) => {
+      if (activeTab !== 'share') return;
+      const files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length) {
+        e.preventDefault();
+        shareUploadSelected(files);
+      }
+    });
+
+    let radioData = null;
+    let radioSubTab = 'mine';
+    let radioSearchResults = [];
+    let radioSearchLoading = false;
+    async function refreshRadio() {
+      try {
+        radioData = await apiFetch('/remote/api/radio/status');
+        renderRadio();
+      } catch (e) { toast(e.message); }
+    }
+    function setRadioSubTab(st) {
+      radioSubTab = st;
+      renderRadio();
+    }
+    async function remoteSearchBrowser() {
+      const q = (document.getElementById('rbQuery')?.value || '').trim();
+      const cc = (document.getElementById('rbCountry')?.value || '').trim();
+      radioSearchLoading = true;
+      renderRadio();
+      try {
+        const params = new URLSearchParams({ q, countrycode: cc, limit: '20', hidebroken: 'true' });
+        const res = await apiFetch('/remote/api/radio/browser/search?' + params.toString());
+        radioSearchResults = res.stations || [];
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        radioSearchLoading = false;
+        renderRadio();
+      }
+    }
+    async function remotePreviewRadio(idx) {
+      const item = radioSearchResults[idx];
+      if (!item) return;
+      try {
+        await apiFetch('/remote/api/radio/preview', {
+          method: 'POST',
+          body: JSON.stringify({ url: item.url_resolved, title: item.name, is_hls: item.is_hls, station_uuid: item.station_uuid })
+        });
+        await refreshRadio();
+      } catch (e) { toast(e.message); }
+    }
+    async function remoteSaveFromBrowser(idx) {
+      const item = radioSearchResults[idx];
+      if (!item) return;
+      try {
+        await apiFetch('/remote/api/radio/stations', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: item.name,
+            url: item.url_resolved,
+            source: 'radio_browser',
+            station_uuid: item.station_uuid,
+            country_code: item.country_code,
+            tags: item.tags,
+            codec: item.codec,
+            bitrate: item.bitrate,
+            is_hls: item.is_hls,
+            favicon_url: item.favicon_url
+          })
+        });
+        item.already_saved = true;
+        toast('Emisora guardada');
+        await refreshRadio();
+      } catch (e) { toast(e.message); }
+    }
+    async function remoteAddManualRadio() {
+      const name = (document.getElementById('rmName')?.value || '').trim();
+      const url = (document.getElementById('rmUrl')?.value || '').trim();
+      if (!name || !url) { toast('Completá nombre y URL'); return; }
+      try {
+        await apiFetch('/remote/api/radio/stations', {
+          method: 'POST',
+          body: JSON.stringify({ name, url, source: 'manual' })
+        });
+        toast('Emisora agregada');
+        radioSubTab = 'mine';
+        await refreshRadio();
+      } catch (e) { toast(e.message); }
+    }
+    async function remoteExportM3u() {
+      try {
+        const token = localStorage.getItem(TOKEN_KEY) || '';
+        const headers = token ? { 'Authorization': 'Bearer ' + token } : {};
+        const r = await fetch('/remote/api/radio/stations/export-m3u', { headers });
+        if (r.status === 401) { localStorage.removeItem(TOKEN_KEY); showPair(); return; }
+        if (!r.ok) throw new Error('Error HTTP ' + r.status);
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'sitges-home-radios.m3u';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        toast('Lista descargada: sitges-home-radios.m3u');
+      } catch (e) { toast(e.message || 'Error exportando .m3u'); }
+    }
+    function renderRadio() {
+      const box = document.getElementById('tab-radio');
+      if (!box) return;
+      if (!radioData) { box.innerHTML = '<h2>Radios y Ambiente</h2><div class="muted">Cargando...</div>'; return; }
+      const st = radioData.state || {};
+      const stations = radioData.stations || [];
+      const amb = st.ambient_sounds || [];
+      const volPct = Math.round((st.volume || 0.55) * 100);
+      const rem = st.sleep_remaining_seconds || 0;
+      const remTxt = st.sleep_timer_active ? `Apagado en ${Math.floor(rem/60)}m ${rem%60}s${st.fading?' (fade-out)':''}` : 'Sin temporizador';
+      const subContent = radioSubTab === 'mine' ? `
+        ${stations.length ? `
+          <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+            <button class="btn" style="padding:6px 10px;font-size:11px" onclick="remoteExportM3u()">Exportar .m3u</button>
+          </div>
+        ` + stations.map(s => `
+          <div class="dev-row">
+            <div style="min-width:0;flex:1">
+              <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600">${s.favorite ? '★ ' : ''}${s.name}</div>
+              <div class="muted">${[s.codec, s.bitrate ? s.bitrate+'k' : '', s.is_hls ? 'HLS' : ''].filter(Boolean).join(' · ') || 'Stream'}</div>
+            </div>
+            <button class="btn ${st.playing && st.source_type==='radio' && st.source_id===s.id ? 'btn-on' : 'btn-accent'}" style="padding:8px 12px;flex-shrink:0" onclick="radioPlay('radio','${s.id}')">Escuchar</button>
+          </div>
+        `).join('') : '<div class="muted">Todavía no guardaste radios. Buscá en Radio Browser o agregá una URL.</div>'}
+      ` : radioSubTab === 'browser' ? `
+        <div style="display:flex;gap:6px;margin-bottom:8px">
+          <input id="rbQuery" class="input" style="padding:9px;font-size:13px" placeholder="Buscar radio (ej. Rock, Urbana...)" onkeydown="if(event.key==='Enter')remoteSearchBrowser()" />
+          <select id="rbCountry" class="input" style="width:92px;padding:9px 6px;font-size:12px">
+            <option value="AR">AR</option>
+            <option value="">Todos</option>
+            <option value="UY">UY</option>
+            <option value="ES">ES</option>
+            <option value="US">US</option>
+          </select>
+          <button class="btn btn-accent" style="padding:9px 12px;flex-shrink:0" onclick="remoteSearchBrowser()">Buscar</button>
+        </div>
+        ${radioSearchLoading ? '<div class="muted">Buscando en radio-browser.info...</div>' : (
+          radioSearchResults.length ? radioSearchResults.map((r, i) => `
+            <div class="dev-row">
+              <div style="min-width:0;flex:1">
+                <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600">${r.name}</div>
+                <div class="muted">${[r.country_code, r.codec, r.bitrate ? r.bitrate+'k' : '', r.is_hls ? 'HLS' : ''].filter(Boolean).join(' · ')}</div>
+              </div>
+              <div class="row" style="gap:4px;flex-shrink:0">
+                <button class="btn" style="padding:6px 10px;font-size:11px" onclick="remotePreviewRadio(${i})">Probar</button>
+                <button class="btn ${r.already_saved ? 'btn-on' : 'btn-accent'}" style="padding:6px 10px;font-size:11px" ${r.already_saved ? 'disabled' : ''} onclick="remoteSaveFromBrowser(${i})">${r.already_saved ? 'Guardada' : 'Agregar'}</button>
+              </div>
+            </div>
+          `).join('') : '<div class="muted">Tocá Buscar para explorar radios en radio-browser.info.</div>'
+        )}
+      ` : `
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <input id="rmName" class="input" style="padding:10px;font-size:13px" placeholder="Nombre de la radio" />
+          <input id="rmUrl" class="input" style="padding:10px;font-size:13px" placeholder="https://stream.ejemplo.com/radio.mp3" />
+          <button class="btn btn-accent" onclick="remoteAddManualRadio()">Guardar radio</button>
+        </div>
+      `;
+      box.innerHTML = `
+        <div class="row" style="margin-bottom:10px">
+          <h2 style="margin:0">Radios y Ambiente</h2>
+          <button class="btn" style="padding:6px 10px;font-size:12px" onclick="refreshRadio()">↻</button>
+        </div>
+        <div style="padding:12px;border-radius:12px;border:1px solid var(--border);background:var(--bg);margin-bottom:12px">
+          <div class="row">
+            <div>
+              <div style="font-weight:700;font-size:14px">${st.playing ? st.title : 'Detenido'}</div>
+              <div class="muted">${st.playing ? (st.source_type==='radio'?'Radio en vivo':'Sonido offline') + ' · ' + remTxt : 'Elegí un sonido o emisora'}</div>
+            </div>
+            ${st.playing ? '<button class="btn btn-off" style="padding:8px 12px" onclick="radioStop()">Detener</button>' : ''}
+          </div>
+          <div style="margin-top:10px">
+            <div class="row"><span class="muted">Volumen</span><span class="muted" id="radioVolLbl">${volPct}%</span></div>
+            <input type="range" min="0" max="100" value="${volPct}" style="width:100%" onchange="radioSetVolume(this.value)" oninput="document.getElementById('radioVolLbl').textContent=this.value+'%'" />
+          </div>
+          <div style="margin-top:10px">
+            <div class="muted" style="margin-bottom:6px">Temporizador con fade-out</div>
+            <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px">
+              <button class="btn" style="padding:8px 4px;font-size:12px" onclick="radioSetSleep(15)">15m</button>
+              <button class="btn" style="padding:8px 4px;font-size:12px" onclick="radioSetSleep(30)">30m</button>
+              <button class="btn" style="padding:8px 4px;font-size:12px" onclick="radioSetSleep(45)">45m</button>
+              <button class="btn" style="padding:8px 4px;font-size:12px" onclick="radioSetSleep(60)">60m</button>
+              <button class="btn" style="padding:8px 4px;font-size:12px" onclick="radioSetSleep(0)">Off</button>
+            </div>
+          </div>
+        </div>
+        <h2>Sonidos ambiente (offline)</h2>
+        <div class="grid2" style="margin-bottom:14px">
+          ${amb.map(a => `<button class="btn ${st.playing && st.source_type==='ambient' && st.source_id===a.id ? 'btn-on' : ''}" onclick="radioPlay('ambient','${a.id}')">${a.name}</button>`).join('')}
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px">
+          <button class="btn ${radioSubTab==='mine'?'btn-accent':''}" style="padding:8px 4px;font-size:12px" onclick="setRadioSubTab('mine')">Mis radios</button>
+          <button class="btn ${radioSubTab==='browser'?'btn-accent':''}" style="padding:8px 4px;font-size:12px" onclick="setRadioSubTab('browser')">Buscar</button>
+          <button class="btn ${radioSubTab==='manual'?'btn-accent':''}" style="padding:8px 4px;font-size:12px" onclick="setRadioSubTab('manual')">+ URL</button>
+        </div>
+        ${subContent}
+      `;
+    }
+    async function radioPlay(source_type, source_id) {
+      try {
+        await apiFetch('/remote/api/radio/play', { method: 'POST', body: JSON.stringify({ source_type, source_id }) });
+        await refreshRadio();
+      } catch (e) { toast(e.message); }
+    }
+    async function radioStop() {
+      try {
+        await apiFetch('/remote/api/radio/stop', { method: 'POST' });
+        await refreshRadio();
+      } catch (e) { toast(e.message); }
+    }
+    async function radioSetVolume(pct) {
+      try {
+        await apiFetch('/remote/api/radio/volume', { method: 'POST', body: JSON.stringify({ volume: Number(pct)/100 }) });
+      } catch (e) { toast(e.message); }
+    }
+    async function radioSetSleep(mins) {
+      try {
+        await apiFetch('/remote/api/radio/sleep-timer', { method: 'POST', body: JSON.stringify({ minutes: mins, fade_seconds: 60 }) });
+        toast(mins > 0 ? ('Apagado en ' + mins + ' min') : 'Temporizador cancelado');
+        await refreshRadio();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function shareOpenTv(id) {
+      try { await apiFetch('/remote/api/share/items/' + encodeURIComponent(id) + '/open-tv', { method: 'POST' }); toast('Abriendo en TV...'); }
+      catch (e) { toast(e.message); }
+    }
+
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/remote/sw.js', { scope: '/remote' }).catch(() => {});
     }
     if (localStorage.getItem(TOKEN_KEY)) {
       showApp();
+      apiFetch('/remote/api/session-cookie', { method: 'POST' }).catch(() => {});
       refreshStatus();
+      setInterval(() => { if (activeTab === 'share') refreshShare(true); }, 5000);
     } else {
       showPair();
     }
@@ -682,12 +1327,18 @@ class RemoteManager:
                 return False
             return secrets.compare_digest(candidate.strip(), self._pin)
 
-    def _verify_token(self, authorization: str | None) -> dict[str, Any]:
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(status_code=401, detail="Token requerido.")
-        token = authorization[7:].strip()
+    def _verify_token(
+        self,
+        authorization: str | None,
+        cookie_token: str | None = None,
+    ) -> dict[str, Any]:
+        token = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        elif cookie_token:
+            token = cookie_token.strip()
         if not token:
-            raise HTTPException(status_code=401, detail="Token vacío.")
+            raise HTTPException(status_code=401, detail="Token requerido.")
         thash = _hash_token(token)
         with self._conn() as conn:
             row = conn.execute(
@@ -812,10 +1463,32 @@ class RemoteManager:
     def _collect_safe_mobile_status(self) -> dict[str, Any]:
         """Solo expone controles de uso diario; NUNCA config.json, API keys, local_key, backups ni logs."""
         tvs: list[dict[str, Any]] = []
+        tv_button_labels: dict[str, str] = {}
         try:
-            from backend.fixtures.android_tv.fixture import _load_tvs
+            from backend.fixtures.android_tv.fixture import (
+                TV_BUTTON_LABELS,
+                _load_tvs,
+                _normalize_remote_config,
+            )
 
-            tvs = [{"id": t["id"], "name": t["name"], "paired": bool(t.get("paired"))} for t in _load_tvs()]
+            tv_button_labels = dict(TV_BUTTON_LABELS)
+            for t in _load_tvs():
+                rcfg = _normalize_remote_config(t.get("remote_config"))
+                rem_btns = (
+                    rcfg["enabled_buttons"]
+                    if rcfg["same_buttons_on_remote"]
+                    else rcfg["remote_enabled_buttons"]
+                )
+                tvs.append(
+                    {
+                        "id": t["id"],
+                        "name": t["name"],
+                        "paired": bool(t.get("paired")),
+                        "remote_buttons": rem_btns,
+                        "show_numpad_drawer": bool(rcfg["show_numpad_drawer"]),
+                        "app_shortcuts": [a for a in rcfg["app_shortcuts"] if a.get("enabled")],
+                    }
+                )
         except Exception:
             pass
 
@@ -890,6 +1563,7 @@ class RemoteManager:
         return {
             "app_name": BRANDING.app_name,
             "tvs": tvs,
+            "tv_button_labels": tv_button_labels,
             "advanced_devices": advanced_devices,
             "domotics": domotics,
             "scenes": scenes,
@@ -986,13 +1660,378 @@ class RemoteManager:
                     (sid, _hash_token(raw_token), dev_name, ua, client_ip, now_iso, now_iso),
                 )
                 conn.commit()
-            return {"ok": True, "session_id": sid, "device_name": dev_name, "token": raw_token}
+            resp = JSONResponse({"ok": True, "session_id": sid, "device_name": dev_name, "token": raw_token})
+            resp.set_cookie(
+                key=REMOTE_COOKIE_NAME,
+                value=raw_token,
+                httponly=True,
+                samesite="lax",
+                path="/remote",
+            )
+            return resp
+
+        @rapp.post("/remote/api/session-cookie")
+        def remote_set_session_cookie(authorization: str | None = Header(default=None)) -> JSONResponse:
+            rm._verify_token(authorization)
+            raw_token = (authorization or "")[7:].strip()
+            resp = JSONResponse({"ok": True})
+            resp.set_cookie(
+                key=REMOTE_COOKIE_NAME,
+                value=raw_token,
+                httponly=True,
+                samesite="lax",
+                path="/remote",
+            )
+            return resp
 
         @rapp.post("/remote/api/logout")
-        def remote_logout(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-            sess = rm._verify_token(authorization)
+        def remote_logout(
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> JSONResponse:
+            sess = rm._verify_token(authorization, sitges_remote_session)
             rm.revoke_session(sess["id"])
-            return {"ok": True}
+            resp = JSONResponse({"ok": True})
+            resp.delete_cookie(key=REMOTE_COOKIE_NAME, path="/remote")
+            return resp
+
+        # --- LAN Drop (Compartir) endpoints autenticados ---
+        @rapp.get("/remote/api/share/items")
+        def remote_share_list(
+            peer: str | None = None,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            sess = rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            return share_manager.list_items(peer_name=peer or sess.get("device_name"))
+
+        @rapp.post("/remote/api/share/text", status_code=201)
+        def remote_share_text(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            sess = rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            item = share_manager.create_text_item(
+                str(body.get("text") or ""),
+                str(body.get("sender_name") or sess.get("device_name") or "Remoto"),
+                str(body.get("target_name") or "Todos"),
+            )
+            try:
+                from backend.main import ws_manager
+
+                ws_manager.broadcast_threadsafe("share_updated", {"action": "created", "item": item})
+            except Exception:
+                pass
+            return {"ok": True, "item": item}
+
+        @rapp.post("/remote/api/share/upload", status_code=201)
+        async def remote_share_upload(
+            request: Request,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            sess = rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            fname = request.headers.get("x-file-name") or "archivo"
+            sender = request.headers.get("x-sender-name") or sess.get("device_name") or "Remoto"
+            target = request.headers.get("x-target-name") or "Todos"
+            ctype = request.headers.get("content-type") or "application/octet-stream"
+            item = await share_manager.save_stream_upload(
+                request,
+                filename=fname,
+                content_type=ctype,
+                sender_name=sender,
+                target_name=target,
+            )
+            try:
+                from backend.main import ws_manager
+
+                ws_manager.broadcast_threadsafe("share_updated", {"action": "created", "item": item})
+            except Exception:
+                pass
+            return {"ok": True, "item": item}
+
+        @rapp.get("/remote/api/share/files/{item_id}")
+        def remote_share_file(
+            item_id: str,
+            request: Request,
+            inline: bool = False,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> Response:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            return share_manager.build_file_response(item_id, request, inline=inline)
+
+        @rapp.delete("/remote/api/share/items/{item_id}")
+        def remote_share_delete(
+            item_id: str,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            if not share_manager.delete_item(item_id):
+                raise HTTPException(status_code=404, detail="Elemento no encontrado.")
+            return {"ok": True, "deleted": item_id}
+
+        @rapp.delete("/remote/api/share/items")
+        def remote_share_clear(
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            return {"ok": True, "deleted_count": share_manager.clear_all()}
+
+        @rapp.post("/remote/api/share/items/{item_id}/open-tv")
+        async def remote_share_open_tv(
+            item_id: str,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.share import share_manager
+
+            return await asyncio.to_thread(share_manager.open_on_tv, item_id)
+
+        # --- Radios y Sonidos ambiente (autenticados) ---
+        @rapp.get("/remote/api/radio/status")
+        def remote_radio_status(
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            return {
+                "state": radio_ambient_manager.get_state(),
+                "stations": radio_ambient_manager.list_stations(),
+            }
+
+        @rapp.post("/remote/api/radio/play")
+        async def remote_radio_play(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            stype = str(body.get("source_type") or "").strip().lower()
+            sid = str(body.get("source_id") or "").strip()
+            try:
+                if stype == "ambient":
+                    st = await radio_ambient_manager.play_ambient(sid)
+                elif stype == "radio":
+                    st = await radio_ambient_manager.play_station(sid)
+                else:
+                    raise ValueError("source_type debe ser 'ambient' o 'radio'.")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"ok": True, "state": st}
+
+        @rapp.post("/remote/api/radio/stop")
+        async def remote_radio_stop(
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            st = await radio_ambient_manager.stop(reason="remote")
+            return {"ok": True, "state": st}
+
+        @rapp.post("/remote/api/radio/volume")
+        async def remote_radio_volume(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            vol = float(body.get("volume", 0.55))
+            st = await radio_ambient_manager.set_volume(vol)
+            return {"ok": True, "state": st}
+
+        @rapp.post("/remote/api/radio/sleep-timer")
+        async def remote_radio_sleep_timer(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            mins = float(body.get("minutes", 0))
+            fade = int(body.get("fade_seconds", 60))
+            st = await radio_ambient_manager.set_sleep_timer(mins, fade)
+            return {"ok": True, "state": st}
+
+        @rapp.post("/remote/api/radio/stations", status_code=201)
+        def remote_radio_create_station(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            try:
+                st = radio_ambient_manager.create_station(
+                    str(body.get("name") or ""),
+                    str(body.get("url") or ""),
+                    bool(body.get("favorite", False)),
+                    source=str(body.get("source") or "manual"),
+                    station_uuid=body.get("station_uuid"),
+                    country_code=str(body.get("country_code") or ""),
+                    tags=str(body.get("tags") or ""),
+                    codec=str(body.get("codec") or ""),
+                    bitrate=int(body.get("bitrate") or 0),
+                    is_hls=body.get("is_hls"),
+                    favicon_url=body.get("favicon_url"),
+                    volume_offset=float(body.get("volume_offset", 1.0)),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"ok": True, "station": st, "stations": radio_ambient_manager.list_stations()}
+
+        @rapp.post("/remote/api/radio/stations/{station_id}/refresh")
+        async def remote_radio_refresh_station(
+            station_id: str,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            try:
+                st = await radio_ambient_manager.refresh_station(station_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            return {"ok": True, "station": st, "stations": radio_ambient_manager.list_stations()}
+
+        @rapp.post("/remote/api/radio/stations/import-m3u")
+        def remote_radio_import_m3u(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            try:
+                return radio_ambient_manager.import_playlist_text(str(body.get("text") or ""))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @rapp.get("/remote/api/radio/stations/export-m3u")
+        def remote_radio_export_m3u(
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> Response:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            return Response(
+                content=radio_ambient_manager.export_m3u_text().encode("utf-8"),
+                media_type="audio/x-mpegurl; charset=utf-8",
+                headers={
+                    "Content-Disposition": 'attachment; filename="sitges-home-radios.m3u"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        @rapp.get("/remote/api/radio/browser/search")
+        async def remote_radio_browser_search(
+            q: str = "",
+            countrycode: str = "AR",
+            tag: str = "",
+            codec: str = "",
+            bitrate_min: int = 0,
+            hidebroken: bool = True,
+            order: str = "clickcount",
+            limit: int = 30,
+            offset: int = 0,
+            include_hls: bool = True,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            try:
+                items = await radio_ambient_manager.browser.search(
+                    q=q,
+                    countrycode=countrycode,
+                    tag=tag,
+                    codec=codec,
+                    bitrate_min=bitrate_min,
+                    hidebroken=hidebroken,
+                    order=order,
+                    limit=limit,
+                    offset=offset,
+                    include_hls=include_hls,
+                    saved_uuids=radio_ambient_manager.get_saved_uuids(),
+                )
+                return {"ok": True, "stations": items, "count": len(items)}
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Radio Browser no disponible: {exc}") from exc
+
+        @rapp.get("/remote/api/radio/browser/tags")
+        async def remote_radio_browser_tags(
+            q: str = "",
+            limit: int = 24,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            return {"ok": True, "tags": await radio_ambient_manager.browser.get_tags(q=q, limit=limit)}
+
+        @rapp.post("/remote/api/radio/browser/click/{station_uuid}")
+        async def remote_radio_browser_click(
+            station_uuid: str,
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            return {"ok": await radio_ambient_manager.browser.notify_click(station_uuid)}
+
+        @rapp.post("/remote/api/radio/preview")
+        async def remote_radio_preview(
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+            sitges_remote_session: str | None = Cookie(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization, sitges_remote_session)
+            from backend.core.radio_ambient import radio_ambient_manager
+
+            try:
+                st = await radio_ambient_manager.play_preview(
+                    url=str(body.get("url") or ""),
+                    title=str(body.get("title") or "Vista previa"),
+                    is_hls=bool(body.get("is_hls", False)),
+                    station_uuid=body.get("station_uuid"),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"ok": True, "state": st}
 
         @rapp.get("/remote/api/status")
         def remote_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -1066,7 +2105,18 @@ class RemoteManager:
             rm._verify_token(authorization)
             from backend.fixtures.android_tv.fixture import send_tv_key_async
 
-            return await send_tv_key_async(tv_id, str(body.get("key", "POWER")))
+            return await send_tv_key_async(tv_id, str(body.get("key", "")))
+
+        @rapp.post("/remote/api/tv/{tv_id}/launch")
+        async def remote_tv_launch(
+            tv_id: str,
+            body: dict[str, Any],
+            authorization: str | None = Header(default=None),
+        ) -> dict[str, Any]:
+            rm._verify_token(authorization)
+            from backend.fixtures.android_tv.fixture import launch_tv_app_async
+
+            return await launch_tv_app_async(tv_id, str(body.get("app_link", "")))
 
         @rapp.post("/remote/api/domotics/{provider}/{device_id:path}/power")
         async def remote_domotics_power(

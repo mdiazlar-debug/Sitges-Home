@@ -30,9 +30,9 @@ export function ToggleSwitch({
       } ${checked ? "bg-active" : "bg-surface ring-1 ring-border"}`}
     >
       <span
-        className={`inline-block transform rounded-full bg-white shadow-xs transition-transform ${
+        className={`inline-block transform rounded-full bg-white shadow-sm transition-transform ${
           isSm
-            ? `h-3.5 w-3.5 ${checked ? "translate-x-4.5" : "translate-x-0.5"}`
+            ? `h-3.5 w-3.5 ${checked ? "translate-x-[18px]" : "translate-x-0.5"}`
             : `h-4 w-4 ${checked ? "translate-x-6" : "translate-x-1"}`
         }`}
       />

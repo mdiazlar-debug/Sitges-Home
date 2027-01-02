@@ -26,9 +26,10 @@ import {
   VolumeX,
 } from "lucide-react";
 import { AdvancedDeviceConfigModal } from "../components/AdvancedDeviceConfigModal";
+import { TvButtonsConfigModal } from "../components/TvButtonsConfigModal";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { api } from "../services/api";
-import type { AdvancedDevice } from "../types/api";
+import type { AdvancedDevice, TvCatalogResponse, TvRemoteConfig } from "../types/api";
 
 interface DomoticsPageProps {
   onNotice: (message: string) => void;
@@ -85,6 +86,9 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
 
   // Android TV
   const [tvs, setTvs] = useState<Array<Record<string, unknown>>>([]);
+  const [tvCatalog, setTvCatalog] = useState<TvCatalogResponse | null>(null);
+  const [configuringTv, setConfiguringTv] = useState<Record<string, unknown> | null>(null);
+  const [numpadOpenByTv, setNumpadOpenByTv] = useState<Record<string, boolean>>({});
   const [tvForm, setTvForm] = useState({ name: "TV Living", ip: "", mac: "", aliases: "tele, televisor" });
   const [pinDrafts, setPinDrafts] = useState<Record<string, string>>({});
 
@@ -101,13 +105,14 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [tRes, sRes, tvRes, wRes, slRes, advRes] = await Promise.all([
+      const [tRes, sRes, tvRes, wRes, slRes, advRes, catRes] = await Promise.all([
         api.listTuyaDevices().catch(() => ({ devices: [] })),
         api.listSonoffDevices().catch(() => ({ devices: [] })),
         api.listAndroidTvs().catch(() => ({ tvs: [] })),
         api.listWolDevices().catch(() => ({ devices: [] })),
         api.smartlifeStatus().catch(() => null),
         api.listAdvancedDevices(false, false).catch(() => ({ devices: [] })),
+        api.getAndroidTvCatalog().catch(() => null),
       ]);
       setTuyaDevices(tRes.devices);
       setSonoffDevices(sRes.devices);
@@ -115,6 +120,7 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
       setWolDevices(wRes.devices);
       setSlStatus(slRes);
       setAdvancedDevices(advRes.devices);
+      if (catRes) setTvCatalog(catRes);
     } catch {
       // ignore
     }
@@ -940,6 +946,14 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
                       </button>
                       <button
                         type="button"
+                        onClick={() => setConfiguringTv(tv)}
+                        className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60 hover:text-accent"
+                      >
+                        <Sliders className="h-3.5 w-3.5" />
+                        <span>Configurar botones</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={async () => {
                           await api.deleteAndroidTv(id);
                           await loadAll();
@@ -1043,11 +1057,11 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
                         </button>
                         <button
                           type="button"
-                          onClick={() => sendKey("MUTE")}
+                          onClick={() => sendKey("VOLUME_MUTE")}
                           className="flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3.5 py-2 text-xs text-text-secondary hover:border-accent hover:text-text-primary"
                         >
                           <VolumeX className="h-4 w-4" />
-                          <span>Mute</span>
+                          <span>Silenciar</span>
                         </button>
                       </div>
 
@@ -1069,6 +1083,126 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
                           <span>Inicio</span>
                         </button>
                       </div>
+
+                      {/* Botones extra configurados + panel desplegable 123 / Colores + atajos de apps */}
+                      {(() => {
+                        const rc = (tv.remote_config || {}) as Partial<TvRemoteConfig>;
+                        const extraKeys = (rc.enabled_buttons || []).filter(
+                          (k) => k !== "VOLUME_MUTE" && k !== "MEDIA_PLAY_PAUSE"
+                        );
+                        const labelByKey = new Map((tvCatalog?.buttons || []).map((b) => [b.key, b.label]));
+                        const activeShortcuts = (rc.app_shortcuts || []).filter((a) => a.enabled);
+                        const numpadOpen = Boolean(numpadOpenByTv[id]);
+
+                        return (
+                          <>
+                            {(extraKeys.length > 0 || rc.show_numpad_drawer) && (
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {extraKeys.map((k) => (
+                                  <button
+                                    key={k}
+                                    type="button"
+                                    onClick={() => sendKey(k)}
+                                    className="rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary transition hover:border-accent hover:text-text-primary"
+                                  >
+                                    {labelByKey.get(k) || k}
+                                  </button>
+                                ))}
+                                {rc.show_numpad_drawer && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setNumpadOpenByTv((prev) => ({ ...prev, [id]: !prev[id] }))
+                                    }
+                                    className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                                      numpadOpen
+                                        ? "border-accent bg-accent/15 text-accent"
+                                        : "border-border bg-surface text-text-secondary hover:border-accent hover:text-text-primary"
+                                    }`}
+                                  >
+                                    123 · Colores
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {rc.show_numpad_drawer && numpadOpen && (
+                              <div className="space-y-2 rounded-xl border border-border bg-canvas/80 p-3">
+                                <div className="grid max-w-[220px] grid-cols-3 gap-1.5">
+                                  {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((n) => (
+                                    <button
+                                      key={n}
+                                      type="button"
+                                      onClick={() => sendKey(n)}
+                                      className="rounded-lg border border-border bg-surface py-1.5 text-xs font-semibold text-text-primary hover:border-accent"
+                                    >
+                                      {n}
+                                    </button>
+                                  ))}
+                                  <div />
+                                  <button
+                                    type="button"
+                                    onClick={() => sendKey("0")}
+                                    className="rounded-lg border border-border bg-surface py-1.5 text-xs font-semibold text-text-primary hover:border-accent"
+                                  >
+                                    0
+                                  </button>
+                                  <div />
+                                </div>
+                                <div className="flex max-w-[220px] gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => sendKey("PROG_RED")}
+                                    title="Rojo"
+                                    className="h-7 flex-1 rounded-lg bg-red-600/80 hover:bg-red-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => sendKey("PROG_GREEN")}
+                                    title="Verde"
+                                    className="h-7 flex-1 rounded-lg bg-emerald-600/80 hover:bg-emerald-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => sendKey("PROG_YELLOW")}
+                                    title="Amarillo"
+                                    className="h-7 flex-1 rounded-lg bg-amber-500/80 hover:bg-amber-400"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => sendKey("PROG_BLUE")}
+                                    title="Azul"
+                                    className="h-7 flex-1 rounded-lg bg-blue-600/80 hover:bg-blue-500"
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {activeShortcuts.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <span className="text-[11px] font-medium text-text-muted">Apps:</span>
+                                {activeShortcuts.map((app) => (
+                                  <button
+                                    key={app.id}
+                                    type="button"
+                                    onClick={async () => {
+                                      const r = await api.androidTvLaunch(id, app.url);
+                                      onNotice(
+                                        r.ok
+                                          ? `Abriendo ${app.name} en ${tv.name}...`
+                                          : r.error || `No se pudo abrir ${app.name}.`
+                                      );
+                                    }}
+                                    className="rounded-xl border border-accent/40 bg-accent/10 px-3 py-1.5 text-xs font-semibold text-accent transition hover:bg-accent/20"
+                                  >
+                                    {app.name}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -1403,6 +1537,14 @@ export function DomoticsPage({ onNotice, onRefreshGlobal }: DomoticsPageProps) {
           )}
         </section>
       )}
+
+      <TvButtonsConfigModal
+        tv={configuringTv}
+        catalog={tvCatalog}
+        onClose={() => setConfiguringTv(null)}
+        onSaved={loadAll}
+        onNotice={onNotice}
+      />
 
       <AdvancedDeviceConfigModal
         device={configuringDevice}

@@ -1,20 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   CloudUpload,
   Download,
+  Eye,
+  EyeOff,
   HardDrive,
   Lock,
   LogOut,
   RefreshCw,
+  Shield,
   ShieldAlert,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { BRANDING } from "../config/branding";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { api } from "../services/api";
-import type { DriveBackupFile, GoogleAuthStatus } from "../types/api";
+import type {
+  BackupPreviewResponse,
+  BackupRestoreMode,
+  BackupRestoreResponse,
+  BackupRestoreSections,
+  DriveBackupFile,
+  GoogleAuthStatus,
+} from "../types/api";
 
 interface BackupAccountSectionProps {
   onNotice: (message: string) => void;
@@ -41,11 +56,71 @@ function formatLocalDateTime(iso?: string | null): string {
   });
 }
 
+function PasswordInput({
+  value,
+  onChange,
+  placeholder,
+  autoFocus = false,
+  onKeyDown,
+  className = "",
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  placeholder: string;
+  autoFocus?: boolean;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  className?: string;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className={`relative flex items-center ${className}`}>
+      <input
+        type={visible ? "text" : "password"}
+        value={value}
+        autoFocus={autoFocus}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={onKeyDown}
+        placeholder={placeholder}
+        className="w-full rounded-xl border border-border bg-surface py-2 pl-3 pr-9 text-xs text-text-primary outline-none focus:border-accent"
+      />
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() => setVisible((v) => !v)}
+        title={visible ? "Ocultar contraseña" : "Mostrar contraseña"}
+        className="absolute right-2.5 text-text-muted transition hover:text-text-primary"
+      >
+        {visible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+      </button>
+    </div>
+  );
+}
+
+function getDriveSecretsBadge(file: DriveBackupFile): { label: string; cls: string } {
+  const low = file.name.toLowerCase();
+  const hasSecrets =
+    file.includes_secrets !== undefined && file.includes_secrets !== null
+      ? file.includes_secrets
+      : low.includes("_con_claves.")
+        ? true
+        : low.includes("_sin_claves.")
+          ? false
+          : null;
+
+  if (hasSecrets === true) {
+    return { label: "Con claves", cls: "bg-active/20 text-active" };
+  }
+  if (hasSecrets === false) {
+    return { label: "Sin claves", cls: "bg-amber-500/20 text-amber-300" };
+  }
+  return { label: "Desconocido (respaldo anterior)", cls: "bg-surface text-text-muted" };
+}
+
 export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccountSectionProps) {
-  // Local .sitgesbackup export
+  // Local .sitgesbackup export (Incluir claves ACTIVO por defecto)
   const [expPass, setExpPass] = useState("");
   const [expConfirm, setExpConfirm] = useState("");
-  const [expIncludeSecrets, setExpIncludeSecrets] = useState(false);
+  const [expIncludeSecrets, setExpIncludeSecrets] = useState(true);
   const [expBusy, setExpBusy] = useState(false);
 
   // Local .sitgesbackup import
@@ -54,13 +129,42 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
   const [impBusy, setImpBusy] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Google OAuth / Drive
+  // Google OAuth / Drive (Incluir claves ACTIVO por defecto)
   const [googleStatus, setGoogleStatus] = useState<GoogleAuthStatus | null>(null);
   const [driveFiles, setDriveFiles] = useState<DriveBackupFile[]>([]);
   const [drivePass, setDrivePass] = useState("");
-  const [driveIncludeSecrets, setDriveIncludeSecrets] = useState(false);
+  const [driveIncludeSecrets, setDriveIncludeSecrets] = useState(true);
   const [driveBusy, setDriveBusy] = useState(false);
+  const [oauthAdvancedOpen, setOauthAdvancedOpen] = useState(false);
   const clientJsonRef = useRef<HTMLInputElement | null>(null);
+
+  // Modal de contraseña oculta para restaurar desde Drive (reemplaza window.prompt)
+  const [restoreModalFile, setRestoreModalFile] = useState<DriveBackupFile | null>(null);
+  const [restoreModalPass, setRestoreModalPass] = useState("");
+  const [restoreModalError, setRestoreModalError] = useState<string | null>(null);
+  const [restoreModalBusy, setRestoreModalBusy] = useState(false);
+
+  // Modal de resumen persistente al terminar una restauración
+  const [restoreSummaryResult, setRestoreSummaryResult] = useState<BackupRestoreResponse | null>(null);
+
+  // Modal de vista previa y selección antes de restaurar (tanto local como Drive)
+  const [previewPending, setPreviewPending] = useState<{
+    source: "local" | "drive";
+    label: string;
+    password: string;
+    dataBase64?: string;
+    driveFileId?: string;
+    preview: BackupPreviewResponse;
+  } | null>(null);
+  const [restoreMode, setRestoreMode] = useState<BackupRestoreMode>("merge");
+  const [restoreSections, setRestoreSections] = useState<BackupRestoreSections>({
+    radios: true,
+    devices: true,
+    apps: true,
+    settings: true,
+    legacy_scenes: false,
+  });
+  const [applyingRestore, setApplyingRestore] = useState(false);
 
   const loadGoogle = useCallback(async () => {
     try {
@@ -110,7 +214,6 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
         return;
       }
 
-      // Fallback para navegador web fuera de Tauri
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -141,18 +244,65 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
       let bin = "";
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       const b64 = btoa(bin);
-      const res = await api.importBackup(impPass, b64, true);
-      setImpPass("");
-      setImpFile(null);
-      if (importInputRef.current) importInputRef.current.value = "";
-      await onRefreshGlobal();
-      onNotice(
-        `Respaldo restaurado (${res.restored_files.length} archivos). Conviene reiniciar Sitges Home.`
-      );
+      const preview = await api.previewBackup(impPass, b64);
+      setRestoreMode("merge");
+      setRestoreSections({
+        radios: preview.backup_contents.radios_count > 0,
+        devices:
+          preview.backup_contents.devices_count > 0 ||
+          preview.backup_contents.custom_devices_count > 0,
+        apps:
+          preview.backup_contents.apps_count > 0 || preview.backup_contents.icons_count > 0,
+        settings:
+          preview.backup_contents.has_config || preview.backup_contents.has_secrets,
+        legacy_scenes: false,
+      });
+      setPreviewPending({
+        source: "local",
+        label: impFile.name,
+        password: impPass,
+        dataBase64: b64,
+        preview,
+      });
     } catch (err) {
-      onNotice(err instanceof Error ? err.message : "No se pudo restaurar el respaldo.");
+      onNotice(err instanceof Error ? err.message : "No se pudo inspeccionar el respaldo.");
     } finally {
       setImpBusy(false);
+    }
+  };
+
+  const handleConfirmPreviewRestore = async () => {
+    if (!previewPending) return;
+    setApplyingRestore(true);
+    try {
+      let res: BackupRestoreResponse;
+      if (previewPending.source === "local") {
+        res = await api.importBackup(
+          previewPending.password,
+          previewPending.dataBase64 || "",
+          restoreSections.settings,
+          restoreMode,
+          restoreSections
+        );
+        setImpPass("");
+        setImpFile(null);
+        if (importInputRef.current) importInputRef.current.value = "";
+      } else {
+        res = await api.restoreBackupFromDrive(
+          previewPending.driveFileId || "",
+          previewPending.password,
+          restoreMode,
+          restoreSections
+        );
+      }
+      setPreviewPending(null);
+      await onRefreshGlobal();
+      await loadGoogle();
+      setRestoreSummaryResult(res);
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "Error aplicando la restauración.");
+    } finally {
+      setApplyingRestore(false);
     }
   };
 
@@ -162,7 +312,7 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
       const text = await file.text();
       const st = await api.saveGoogleClientConfig(text);
       setGoogleStatus(st);
-      onNotice("Archivo client_secret.json guardado localmente (fuera del repositorio).");
+      onNotice("Archivo client_secret.json propio guardado localmente (fuera del repositorio).");
     } catch (err) {
       onNotice(err instanceof Error ? err.message : "JSON de Google OAuth inválido.");
     } finally {
@@ -198,7 +348,11 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
       setDrivePass("");
       await loadGoogle();
       await onRefreshGlobal();
-      onNotice("Respaldo cifrado subido a Google Drive.");
+      onNotice(
+        driveIncludeSecrets
+          ? "Respaldo cifrado (con claves) subido a Google Drive."
+          : "Respaldo cifrado (sin claves) subido a Google Drive."
+      );
     } catch (err) {
       onNotice(err instanceof Error ? err.message : "No se pudo subir a Google Drive.");
     } finally {
@@ -206,20 +360,51 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
     }
   };
 
-  const handleRestoreDrive = async (file: DriveBackupFile) => {
-    const pwd = window.prompt(`Ingresá la contraseña para descifrar "${file.name}":`);
-    if (!pwd) return;
-    setDriveBusy(true);
+  const openDriveRestoreModal = (file: DriveBackupFile) => {
+    setRestoreModalFile(file);
+    setRestoreModalPass("");
+    setRestoreModalError(null);
+  };
+
+  const confirmDriveRestore = async () => {
+    if (!restoreModalFile) return;
+    if (!restoreModalPass) {
+      setRestoreModalError("Ingresá la contraseña del respaldo.");
+      return;
+    }
+    setRestoreModalBusy(true);
+    setRestoreModalError(null);
     try {
-      const res = await api.restoreBackupFromDrive(file.id, pwd);
-      await onRefreshGlobal();
-      onNotice(
-        `Restaurado desde Drive (${res.restored_files.length} archivos). Conviene reiniciar Sitges Home.`
-      );
+      const preview = await api.previewDriveBackup(restoreModalFile.id, restoreModalPass);
+      const targetFile = restoreModalFile;
+      const targetPass = restoreModalPass;
+      setRestoreModalFile(null);
+      setRestoreModalPass("");
+      setRestoreMode("merge");
+      setRestoreSections({
+        radios: preview.backup_contents.radios_count > 0,
+        devices:
+          preview.backup_contents.devices_count > 0 ||
+          preview.backup_contents.custom_devices_count > 0,
+        apps:
+          preview.backup_contents.apps_count > 0 || preview.backup_contents.icons_count > 0,
+        settings:
+          preview.backup_contents.has_config || preview.backup_contents.has_secrets,
+        legacy_scenes: false,
+      });
+      setPreviewPending({
+        source: "drive",
+        label: targetFile.name,
+        password: targetPass,
+        driveFileId: targetFile.id,
+        preview,
+      });
     } catch (err) {
-      onNotice(err instanceof Error ? err.message : "Contraseña incorrecta o error restaurando.");
+      setRestoreModalError(
+        err instanceof Error ? err.message : "Contraseña incorrecta o error inspeccionando el respaldo."
+      );
     } finally {
-      setDriveBusy(false);
+      setRestoreModalBusy(false);
     }
   };
 
@@ -234,7 +419,7 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
               <span>Respaldo local cifrado ({BRANDING.backupExtension})</span>
             </h2>
             <p className="mt-1 text-xs text-text-muted">
-              Funciona 100% sin cuenta. Cifrado con Scrypt + AES-256-GCM. Incluye configuración, base SQLite (escenas, horarios, cronómetro), dispositivos, apps e íconos locales. No incluye modelos de voz ni certificados privados de la TV.
+              Funciona 100% sin cuenta. Cifrado con Scrypt + AES-256-GCM. Incluye configuración, apps e íconos locales, dispositivos avanzados (&ldquo;Otros dispositivos&rdquo;), presets/botones de TV y tus API Keys de IA. Por seguridad excluye sesión Smart Life, certificados de TV, sesiones de remoto móvil, escenas, horarios/temporizadores y modelos de voz.
             </p>
           </div>
         </div>
@@ -246,26 +431,22 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
               <Download className="h-4 w-4 text-accent" />
               <span>Exportar respaldo</span>
             </h3>
-            <input
-              type="password"
+            <PasswordInput
               value={expPass}
-              onChange={(e) => setExpPass(e.target.value)}
+              onChange={setExpPass}
               placeholder="Contraseña de respaldo (mín. 8 caracteres)"
-              className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-xs text-text-primary"
             />
-            <input
-              type="password"
+            <PasswordInput
               value={expConfirm}
-              onChange={(e) => setExpConfirm(e.target.value)}
+              onChange={setExpConfirm}
               placeholder="Confirmar contraseña"
-              className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-xs text-text-primary"
             />
             <div
               onClick={() => setExpIncludeSecrets((prev) => !prev)}
               className="flex cursor-pointer items-start justify-between gap-3 text-xs text-text-secondary"
             >
               <span>
-                Incluir claves y sesiones (API Keys IA, claves locales Tuya, token HA, sesión Smart Life y configuración OAuth Google). Se guardan cifradas dentro del archivo.
+                Incluir claves y sesiones (API Keys IA, claves locales Tuya/Sonoff, token HA y sesión Smart Life). Se cifran con tu contraseña (Scrypt + AES-256-GCM).
               </span>
               <ToggleSwitch
                 checked={expIncludeSecrets}
@@ -274,6 +455,11 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
                 ariaLabel="Incluir claves y sesiones en respaldo local"
               />
             </div>
+            {!expIncludeSecrets && (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                Este respaldo NO incluirá API Keys ni sesiones de Smart Life / HA.
+              </p>
+            )}
             <button
               type="button"
               disabled={expBusy}
@@ -284,7 +470,7 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
               <span>{expBusy ? "Cifrando..." : `Guardar respaldo (${BRANDING.backupExtension})...`}</span>
             </button>
             <p className="text-[11px] leading-relaxed text-text-muted">
-              Archivo único cifrado: incluye <code>config.json</code>, <code>hub.db</code>, dispositivos, apps e íconos (excluye modelos de voz, perfiles de navegador y certificados de TV).
+              Archivo único cifrado: incluye <code>config.json</code>, <code>apps.json</code>, íconos, dispositivos avanzados y config de TV (excluye sesión Smart Life, certificados de TV, sesiones de remoto móvil, escenas, horarios/temporizadores, modelos de voz y perfiles de navegador).
             </p>
           </div>
 
@@ -301,15 +487,13 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
               onChange={(e) => setImpFile(e.target.files?.[0] ?? null)}
               className="block w-full text-xs text-text-secondary file:mr-3 file:rounded-lg file:border file:border-border file:bg-surface file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-text-primary"
             />
-            <input
-              type="password"
+            <PasswordInput
               value={impPass}
-              onChange={(e) => setImpPass(e.target.value)}
+              onChange={setImpPass}
               placeholder="Contraseña del archivo .sitgesbackup"
-              className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-xs text-text-primary"
             />
             <p className="text-[11px] text-text-muted">
-              Antes de sobrescribir, Sitges Home guarda una copia preventiva automática en tu carpeta de datos local. Si cambiás de PC, puede hacer falta revincular tu Smart TV con PIN.
+              Restaura automáticamente todo lo que contenga el archivo (incluidas claves si fue creado con claves) y guarda una copia preventiva previa en tu carpeta de datos local.
             </p>
             <button
               type="button"
@@ -340,7 +524,7 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
               <span>Cuenta Google y respaldo en Drive (opcional)</span>
             </h2>
             <p className="mt-1 text-xs text-text-muted">
-              Podés usar {BRANDING.appName} siempre en Modo Invitado. Si conectás Google, los respaldos se cifran primero en tu PC y se guardan en la carpeta privada de la app en Drive (<code>drive.appdata</code>).
+              Podés usar {BRANDING.appName} siempre en Modo Invitado. Si conectás Google, los respaldos se cifran en tu PC y se guardan en la carpeta privada de la app en Drive (<code>drive.appdata</code>).
             </p>
           </div>
 
@@ -354,60 +538,107 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
           </button>
         </div>
 
-        {!googleStatus?.configured ? (
-          <div className="space-y-3 rounded-xl border border-border bg-canvas/60 p-4 text-xs">
-            <p className="font-semibold text-amber-300">Sincronización con Drive no configurada</p>
-            <ol className="list-decimal space-y-1 pl-4 text-text-secondary">
-              {(googleStatus?.setup_guide || []).map((step, i) => (
-                <li key={i}>{step}</li>
-              ))}
-            </ol>
-            <div className="pt-1">
-              <input
-                ref={clientJsonRef}
-                type="file"
-                accept=".json,application/json"
-                className="hidden"
-                onChange={(e) => handleClientJsonSelected(e.target.files?.[0] ?? null)}
-              />
+        {!googleStatus?.authenticated ? (
+          <div className="space-y-3">
+            {googleStatus?.configured ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-canvas/60 p-4">
+                <div className="space-y-0.5 text-xs">
+                  <p className="font-semibold text-text-primary">
+                    {googleStatus.client_source === "user"
+                      ? `Usando tu JSON propio de Google Cloud (${googleStatus.client_id_masked})`
+                      : "Listo para conectar con tu cuenta de Google"}
+                  </p>
+                  <p className="text-text-muted">
+                    {googleStatus.last_error ||
+                      "Tus respaldos se cifran en esta PC antes de subirse a la carpeta privada de la app (drive.appdata)."}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
+                >
+                  Iniciar sesión con Google
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-border bg-canvas/60 p-4 text-xs text-text-secondary">
+                <p className="font-semibold text-amber-300">
+                  Esta compilación no trae cliente OAuth integrado.
+                </p>
+                <p className="mt-1 text-text-muted">
+                  Podés seguir usando {BRANDING.appName} en Modo Invitado con respaldos locales, o cargar tu propio <code>client_secret.json</code> en <strong>Avanzado</strong> abajo.
+                </p>
+              </div>
+            )}
+
+            {/* Sección colapsable Avanzado para usar JSON propio de Google Cloud */}
+            <div className="rounded-xl border border-border bg-canvas/40">
               <button
                 type="button"
-                onClick={() => clientJsonRef.current?.click()}
-                className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
+                onClick={() => setOauthAdvancedOpen((v) => !v)}
+                className="flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-medium text-text-secondary hover:text-text-primary"
               >
-                Cargar client_secret.json (Desktop OAuth)
+                <span>
+                  Avanzado (usar mi propio JSON de Google Cloud)
+                  {googleStatus?.client_source === "embedded" && (
+                    <span className="ml-2 rounded bg-surface px-1.5 py-0.5 text-[10px] text-text-muted">
+                      Cliente integrado activo
+                    </span>
+                  )}
+                  {googleStatus?.client_source === "user" && (
+                    <span className="ml-2 rounded bg-accent/15 px-1.5 py-0.5 text-[10px] text-accent">
+                      JSON propio activo
+                    </span>
+                  )}
+                </span>
+                {oauthAdvancedOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
               </button>
-            </div>
-          </div>
-        ) : !googleStatus.authenticated ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-canvas/60 p-4">
-            <div className="text-xs">
-              <p className="font-semibold text-text-primary">
-                Cliente OAuth listo ({googleStatus.client_id_masked})
-              </p>
-              <p className="text-text-muted">
-                {googleStatus.last_error || "Iniciá sesión en el navegador para habilitar respaldos cifrados en Drive."}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleGoogleLogin}
-                className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
-              >
-                Iniciar sesión con Google
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  await api.deleteGoogleClientConfig();
-                  await loadGoogle();
-                  onNotice("Configuración OAuth eliminada.");
-                }}
-                className="rounded-xl border border-border bg-surface px-3 py-2 text-xs text-text-muted hover:text-rose-400"
-              >
-                Quitar JSON
-              </button>
+
+              {oauthAdvancedOpen && (
+                <div className="space-y-3 border-t border-border px-4 py-3 text-xs">
+                  <ol className="list-decimal space-y-1 pl-4 text-text-muted">
+                    {(googleStatus?.setup_guide || []).map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ol>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      ref={clientJsonRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={(e) => handleClientJsonSelected(e.target.files?.[0] ?? null)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => clientJsonRef.current?.click()}
+                      className="rounded-xl border border-border bg-surface px-3.5 py-2 text-xs font-medium text-text-primary hover:border-accent/60"
+                    >
+                      Cargar client_secret.json propio
+                    </button>
+                    {googleStatus?.has_user_override && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.deleteGoogleClientConfig();
+                          await loadGoogle();
+                          onNotice(
+                            googleStatus.has_embedded_client
+                              ? "JSON propio quitado. Volviste al cliente integrado."
+                              : "Configuración OAuth eliminada."
+                          );
+                        }}
+                        className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/20"
+                      >
+                        {googleStatus.has_embedded_client
+                          ? "Quitar JSON propio (volver al integrado)"
+                          : "Quitar JSON"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -435,35 +666,41 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
             </div>
 
             {/* Subir respaldo cifrado a Drive */}
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-canvas/60 p-4">
-              <input
-                type="password"
-                value={drivePass}
-                onChange={(e) => setDrivePass(e.target.value)}
-                placeholder="Contraseña para cifrar antes de subir (mín. 8 car.)"
-                className="min-w-[220px] flex-1 rounded-xl border border-border bg-surface px-3 py-2 text-xs text-text-primary"
-              />
-              <div
-                onClick={() => setDriveIncludeSecrets((prev) => !prev)}
-                className="flex cursor-pointer items-center gap-2 text-xs text-text-secondary"
-              >
-                <ToggleSwitch
-                  checked={driveIncludeSecrets}
-                  onChange={setDriveIncludeSecrets}
-                  size="sm"
-                  ariaLabel="Incluir claves en respaldo de Drive"
+            <div className="space-y-2.5 rounded-xl border border-border bg-canvas/60 p-4">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <PasswordInput
+                  value={drivePass}
+                  onChange={setDrivePass}
+                  placeholder="Contraseña para cifrar antes de subir (mín. 8 car.)"
+                  className="min-w-[220px] flex-1"
                 />
-                <span>Incluir claves</span>
+                <div
+                  onClick={() => setDriveIncludeSecrets((prev) => !prev)}
+                  className="flex cursor-pointer items-center gap-2 text-xs text-text-secondary"
+                >
+                  <ToggleSwitch
+                    checked={driveIncludeSecrets}
+                    onChange={setDriveIncludeSecrets}
+                    size="sm"
+                    ariaLabel="Incluir claves y sesiones en respaldo de Drive"
+                  />
+                  <span>Incluir claves y sesiones</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={driveBusy}
+                  onClick={handleUploadDrive}
+                  className="flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover disabled:opacity-50"
+                >
+                  <CloudUpload className="h-4 w-4" />
+                  <span>{driveBusy ? "Subiendo..." : "Subir respaldo a Drive"}</span>
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={driveBusy}
-                onClick={handleUploadDrive}
-                className="flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover disabled:opacity-50"
-              >
-                <CloudUpload className="h-4 w-4" />
-                <span>{driveBusy ? "Subiendo..." : "Subir respaldo a Drive"}</span>
-              </button>
+              {!driveIncludeSecrets && (
+                <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                  Este respaldo NO incluirá API Keys ni sesiones de Smart Life / HA.
+                </p>
+              )}
             </div>
 
             {/* Lista de respaldos en Drive */}
@@ -476,46 +713,452 @@ export function BackupAccountSection({ onNotice, onRefreshGlobal }: BackupAccoun
                   Todavía no subiste respaldos cifrados a Google Drive.
                 </p>
               ) : (
-                driveFiles.map((f) => (
-                  <div
-                    key={f.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-canvas/70 px-4 py-2.5 text-xs"
-                  >
-                    <div>
-                      <p className="font-medium text-text-primary">{f.name}</p>
-                      <p className="text-text-muted">
-                        {formatLocalDateTime(f.modified_at || f.created_at)} · {formatBytes(f.size_bytes)}
-                      </p>
+                driveFiles.map((f) => {
+                  const badge = getDriveSecretsBadge(f);
+                  return (
+                    <div
+                      key={f.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-canvas/70 px-4 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="truncate font-medium text-text-primary">{f.name}</p>
+                          <span className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-text-muted">
+                          {formatLocalDateTime(f.modified_at || f.created_at)} · {formatBytes(f.size_bytes)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={driveBusy}
+                          onClick={() => openDriveRestoreModal(f)}
+                          className="rounded-lg border border-border bg-surface px-3 py-1 font-medium text-accent hover:border-accent"
+                        >
+                          Restaurar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={driveBusy}
+                          onClick={async () => {
+                            await api.deleteDriveBackup(f.id);
+                            await loadGoogle();
+                            onNotice("Respaldo eliminado de Drive.");
+                          }}
+                          className="rounded-lg p-1.5 text-text-muted hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={driveBusy}
-                        onClick={() => handleRestoreDrive(f)}
-                        className="rounded-lg border border-border bg-surface px-3 py-1 text-accent hover:border-accent"
-                      >
-                        Restaurar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={driveBusy}
-                        onClick={async () => {
-                          await api.deleteDriveBackup(f.id);
-                          await loadGoogle();
-                          onNotice("Respaldo eliminado de Drive.");
-                        }}
-                        className="rounded-lg p-1.5 text-text-muted hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
         )}
       </section>
+
+      {/* Modal propio de contraseña oculta para restaurar desde Drive (sin window.prompt) */}
+      {restoreModalFile && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !restoreModalBusy) {
+              setRestoreModalFile(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="flex items-center gap-2 text-base font-semibold text-text-primary">
+                  <Lock className="h-4 w-4 text-accent" />
+                  <span>Restaurar respaldo desde Drive</span>
+                </h3>
+                <p className="mt-1 break-all text-xs text-text-muted">{restoreModalFile.name}</p>
+              </div>
+              <button
+                type="button"
+                disabled={restoreModalBusy}
+                onClick={() => setRestoreModalFile(null)}
+                className="rounded-lg p-1 text-text-muted hover:bg-canvas hover:text-text-primary"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-text-secondary">
+                Contraseña del respaldo
+              </label>
+              <PasswordInput
+                value={restoreModalPass}
+                onChange={(v) => {
+                  setRestoreModalPass(v);
+                  if (restoreModalError) setRestoreModalError(null);
+                }}
+                placeholder="Ingresá la contraseña para descifrar"
+                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !restoreModalBusy) {
+                    void confirmDriveRestore();
+                  } else if (e.key === "Escape" && !restoreModalBusy) {
+                    setRestoreModalFile(null);
+                  }
+                }}
+              />
+              {restoreModalError && (
+                <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                  {restoreModalError}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={restoreModalBusy}
+                onClick={() => setRestoreModalFile(null)}
+                className="rounded-xl border border-border bg-canvas px-4 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={restoreModalBusy}
+                onClick={() => void confirmDriveRestore()}
+                className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover disabled:opacity-50"
+              >
+                {restoreModalBusy ? "Descifrando y restaurando..." : "Restaurar ahora"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de vista previa y selección ANTES de ejecutar el restore */}
+      {previewPending && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-border bg-surface p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="flex items-center gap-2 text-base font-semibold text-text-primary">
+                  <Shield className="h-4 w-4 text-accent" />
+                  <span>Vista previa antes de restaurar</span>
+                </h3>
+                <p className="mt-1 break-all text-xs text-text-muted">{previewPending.label}</p>
+              </div>
+              <button
+                type="button"
+                disabled={applyingRestore}
+                onClick={() => setPreviewPending(null)}
+                className="rounded-lg p-1 text-text-muted hover:bg-canvas hover:text-text-primary"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Bloque verde: qué se conserva intacto en esta PC */}
+            <div className="rounded-xl border border-active/35 bg-active/10 p-3.5 text-xs text-emerald-200 space-y-1">
+              <div className="font-semibold text-active">
+                Se conserva intacto en esta PC (nunca se borra):
+              </div>
+              <p>
+                Escenas locales ({previewPending.preview.local_preserved.scenes_count}), horarios (
+                {previewPending.preview.local_preserved.schedules_count}), temporizadores (
+                {previewPending.preview.local_preserved.timers_count}), reglas condicionales (
+                {previewPending.preview.local_preserved.conditional_rules_count}), presencia Wi-Fi (
+                {previewPending.preview.local_preserved.presence_devices_count}), archivos compartidos, sesión Smart Life y certificados de TV.
+              </p>
+              <p className="text-[11px] text-emerald-300/90">
+                Además, se guardará automáticamente una copia preventiva completa (<code>pre_restore_*.zip</code>) antes de aplicar cualquier cambio.
+              </p>
+            </div>
+
+            {/* Selección de secciones */}
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-text-primary">
+                Elegí qué secciones restaurar del respaldo:
+              </div>
+              <div className="divide-y divide-border/60 rounded-xl border border-border bg-canvas/60 text-xs">
+                <div className="flex items-center justify-between px-3.5 py-2.5">
+                  <div>
+                    <div className="font-medium text-text-primary">
+                      Radios guardadas ({previewPending.preview.backup_contents.radios_count})
+                    </div>
+                    <div className="text-[11px] text-text-muted">
+                      En modo Integrar suma las faltantes por UUID/URL sin duplicar ni borrar tus {previewPending.preview.local_preserved.radios_count} radios locales.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={restoreSections.radios}
+                    ariaLabel="Restaurar radios"
+                    onChange={(v) => setRestoreSections((s) => ({ ...s, radios: v }))}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between px-3.5 py-2.5">
+                  <div>
+                    <div className="font-medium text-text-primary">
+                      Dispositivos domóticos ({previewPending.preview.backup_contents.devices_count})
+                    </div>
+                    <div className="text-[11px] text-text-muted">
+                      Tuya, Sonoff, WoL, Android TV y controles avanzados ({previewPending.preview.backup_contents.custom_devices_count}).
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={restoreSections.devices}
+                    ariaLabel="Restaurar dispositivos domóticos"
+                    onChange={(v) => setRestoreSections((s) => ({ ...s, devices: v }))}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between px-3.5 py-2.5">
+                  <div>
+                    <div className="font-medium text-text-primary">
+                      Apps e íconos ({previewPending.preview.backup_contents.apps_count} apps · {previewPending.preview.backup_contents.icons_count} íconos)
+                    </div>
+                    <div className="text-[11px] text-text-muted">
+                      Lanzador de apps/webs e íconos locales personalizados.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={restoreSections.apps}
+                    ariaLabel="Restaurar apps e íconos"
+                    onChange={(v) => setRestoreSections((s) => ({ ...s, apps: v }))}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between px-3.5 py-2.5">
+                  <div>
+                    <div className="font-medium text-text-primary">
+                      Ajustes generales y claves{" "}
+                      {previewPending.preview.backup_contents.has_secrets
+                        ? `(${previewPending.preview.backup_contents.secrets_count} claves)`
+                        : "(sin claves)"}
+                    </div>
+                    <div className="text-[11px] text-text-muted">
+                      Preferencias de config.json, ubicación solar y API Keys portables.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={restoreSections.settings}
+                    ariaLabel="Restaurar ajustes generales"
+                    onChange={(v) => setRestoreSections((s) => ({ ...s, settings: v }))}
+                  />
+                </div>
+
+                {previewPending.preview.backup_contents.legacy_scenes_count > 0 && (
+                  <div className="flex items-center justify-between px-3.5 py-2.5">
+                    <div>
+                      <div className="font-medium text-amber-300">
+                        Escenas de respaldo anterior ({previewPending.preview.backup_contents.legacy_scenes_count})
+                      </div>
+                      <div className="text-[11px] text-text-muted">
+                        Este respaldo viejo incluye escenas. Desactivado por defecto para no mezclar equipos.
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={restoreSections.legacy_scenes}
+                      ariaLabel="Restaurar escenas legadas"
+                      onChange={(v) => setRestoreSections((s) => ({ ...s, legacy_scenes: v }))}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Modo: Integrar vs Reemplazar */}
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-text-primary">Modo de aplicación:</div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setRestoreMode("merge")}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    restoreMode === "merge"
+                      ? "border-accent bg-accent/15 text-text-primary"
+                      : "border-border bg-canvas text-text-secondary hover:border-accent/50"
+                  }`}
+                >
+                  <div className="font-semibold">Integrar (recomendado)</div>
+                  <div className="mt-0.5 text-[11px] text-text-muted">
+                    Suma lo que falta sin borrar lo que ya existe en esta PC.
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRestoreMode("replace")}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    restoreMode === "replace"
+                      ? "border-rose-500 bg-rose-500/15 text-rose-200"
+                      : "border-border bg-canvas text-text-secondary hover:border-rose-500/50"
+                  }`}
+                >
+                  <div className="font-semibold">Reemplazar secciones</div>
+                  <div className="mt-0.5 text-[11px] text-text-muted">
+                    Sobrescribe únicamente las secciones marcadas arriba.
+                  </div>
+                </button>
+              </div>
+
+              {restoreMode === "replace" && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>
+                    <strong>Advertencia:</strong> en modo Reemplazar se sobrescribirán las secciones que dejaste tildadas (tus escenas, horarios, reglas y presencia locales seguirán intactos salvo que tildes Escenas legadas).
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={applyingRestore}
+                onClick={() => setPreviewPending(null)}
+                className="rounded-xl border border-border bg-canvas px-4 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={
+                  applyingRestore ||
+                  (!restoreSections.radios &&
+                    !restoreSections.devices &&
+                    !restoreSections.apps &&
+                    !restoreSections.settings &&
+                    !restoreSections.legacy_scenes)
+                }
+                onClick={() => void handleConfirmPreviewRestore()}
+                className={`rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                  restoreMode === "replace"
+                    ? "bg-rose-500 text-white hover:bg-rose-400"
+                    : "bg-accent text-slate-950 hover:bg-sky-400"
+                }`}
+              >
+                {applyingRestore ? "Aplicando restauración..." : "Confirmar restauración"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal persistente de resumen tras restauración */}
+      {restoreSummaryResult && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <CheckCircle2 className="h-5 w-5 text-active" />
+                <h3 className="text-base font-semibold text-text-primary">
+                  Respaldo restaurado correctamente
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestoreSummaryResult(null)}
+                className="rounded-lg p-1 text-text-muted hover:bg-canvas hover:text-text-primary"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {restoreSummaryResult.summary && (
+              <div className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-canvas/70 p-4 text-xs">
+                <div className="text-text-secondary">
+                  Configuración y ubicación:{" "}
+                  <strong className="text-text-primary">
+                    {restoreSummaryResult.summary.config_restored
+                      ? restoreSummaryResult.summary.location_configured
+                        ? "Restaurada (con ubicación)"
+                        : "Restaurada"
+                      : "No incluida"}
+                  </strong>
+                </div>
+                <div className="text-text-secondary">
+                  Escenas / Horarios:{" "}
+                  <strong className="text-amber-300">Excluidas por seguridad</strong>
+                </div>
+                <div className="text-text-secondary">
+                  Apps / Íconos:{" "}
+                  <strong className="text-text-primary">
+                    {restoreSummaryResult.summary.apps_count} / {restoreSummaryResult.summary.icons_count}
+                  </strong>
+                </div>
+                <div className="text-text-secondary">
+                  Dispositivos domóticos:{" "}
+                  <strong className="text-text-primary">
+                    {restoreSummaryResult.summary.devices_count}
+                  </strong>
+                </div>
+                <div className="col-span-2 text-text-secondary">
+                  Claves y sesiones (IA / Smart Life / HA):{" "}
+                  {restoreSummaryResult.summary.secrets_included ? (
+                    <strong className="text-active">
+                      {restoreSummaryResult.summary.secrets_restored} restaurada(s)
+                      {restoreSummaryResult.summary.secrets_failed > 0
+                        ? ` (${restoreSummaryResult.summary.secrets_failed} con error)`
+                        : ""}
+                    </strong>
+                  ) : (
+                    <strong className="text-amber-300">No incluidas en este archivo</strong>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {restoreSummaryResult.summary &&
+              restoreSummaryResult.summary.missing_or_warnings.length > 0 && (
+                <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    <span>Avisos</span>
+                  </div>
+                  {restoreSummaryResult.summary.missing_or_warnings.map((w, i) => (
+                    <p key={i}>• {w}</p>
+                  ))}
+                </div>
+              )}
+
+            {restoreSummaryResult.pre_restore_backup && (
+              <div className="rounded-xl border border-border bg-canvas/70 px-3 py-2 text-[11px] text-text-secondary">
+                Respaldo automático previo guardado en:{" "}
+                <code className="break-all text-accent">{restoreSummaryResult.pre_restore_backup}</code>
+              </div>
+            )}
+
+            {restoreSummaryResult.tv_relink_note && (
+              <p className="text-[11px] text-text-muted">{restoreSummaryResult.tv_relink_note}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setRestoreSummaryResult(null)}
+                className="rounded-xl border border-border bg-canvas px-4 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await onRefreshGlobal();
+                  window.location.reload();
+                }}
+                className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-accent-hover"
+              >
+                Reiniciar / recargar ahora
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

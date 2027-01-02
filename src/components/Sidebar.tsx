@@ -9,10 +9,13 @@ import {
   Menu,
   Mic,
   Puzzle,
+  Radio,
   RefreshCw,
   Settings,
+  Share2,
   Smartphone,
   User,
+  Wifi,
   X,
 } from "lucide-react";
 import { BRANDING } from "../config/branding";
@@ -37,9 +40,12 @@ const NAV_ITEMS: Array<{
   { id: "dashboard", label: "Inicio", icon: Home },
   { id: "domotica", label: "Domótica", icon: Lightbulb },
   { id: "scenes", label: "Escenas y Horarios", icon: CalendarClock },
+  { id: "presence", label: "Presencia Wi-Fi", icon: Wifi },
+  { id: "radio", label: "Radios y Ambiente", icon: Radio },
   { id: "voice_ai", label: "Voz e IAs", icon: Mic },
   { id: "fixtures", label: "Fixtures", icon: Puzzle },
   { id: "remote", label: "Remoto móvil", icon: Smartphone },
+  { id: "share", label: "Compartir", icon: Share2 },
   { id: "settings", label: "Ajustes", icon: Settings },
 ];
 

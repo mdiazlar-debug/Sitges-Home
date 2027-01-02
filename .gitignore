@@ -26,6 +26,7 @@ subir.bat
 *.sqlite3
 *.sitgesbackup
 google_oauth_client.json
+backend/oauth_client_embedded.json
 client_secret*.json
 backups/
 backend/data/

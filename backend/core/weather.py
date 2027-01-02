@@ -237,6 +237,34 @@ def _decode_windows_cmd_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def detect_primary_lan_ip() -> str | None:
+    """Devuelve la IPv4 LAN real del equipo priorizando interfaces físicas (descarta 127.x y 169.254.x)."""
+    # 1. Reutilizar detector inteligente de interfaces LAN (prioriza Wi-Fi/Ethernet real sobre Docker/WSL/Hyper-V/VPN)
+    try:
+        from backend.core.mobile_remote import detect_lan_ips
+
+        candidates = detect_lan_ips()
+        for ip in candidates:
+            if ip and not ip.startswith(("127.", "169.254.")):
+                return ip
+    except Exception:
+        pass
+
+    # 2. Fallback por ruta por defecto (UDP connect sin enviar paquetes)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith(("127.", "169.254.")):
+                return ip
+        finally:
+            s.close()
+    except Exception:
+        pass
+    return None
+
+
 class NetworkInfoService:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -244,29 +272,24 @@ class NetworkInfoService:
         self._expires_at: float = 0.0
 
     def _has_default_route(self) -> bool:
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                s.connect(("8.8.8.8", 80))
-                ip = s.getsockname()[0]
-                return bool(ip and not ip.startswith(("127.", "169.254.")))
-            finally:
-                s.close()
-        except Exception:
-            return False
+        return detect_primary_lan_ip() is not None
 
     def get_network_info(self, force_refresh: bool = False) -> dict[str, Any]:
         with self._lock:
             if not force_refresh and self._cache is not None and time.monotonic() < self._expires_at:
                 return dict(self._cache)
 
-        online = self._has_default_route()
+        local_ip = detect_primary_lan_ip()
+        online = local_ip is not None
+        remote_port = int(config_manager.get_section("remote").get("port", 8766) or 8766)
         if not online:
-            info = {"online": False, "net_type": "offline", "ssid": None}
+            info = {"online": False, "net_type": "offline", "ssid": None, "ip": None, "remote_port": remote_port}
         elif sys.platform == "win32":
             info = self._probe_windows_network()
+            info["ip"] = local_ip
+            info["remote_port"] = remote_port
         else:
-            info = {"online": True, "net_type": "unknown", "ssid": None}
+            info = {"online": True, "net_type": "unknown", "ssid": None, "ip": local_ip, "remote_port": remote_port}
 
         with self._lock:
             self._cache = info

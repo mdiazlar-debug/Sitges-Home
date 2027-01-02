@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppModal } from "./components/AppModal";
 import { OllamaGuideModal } from "./components/OllamaGuideModal";
+import { PersistentHeader } from "./components/PersistentHeader";
 import { Sidebar } from "./components/Sidebar";
 import { BRANDING } from "./config/branding";
 import { AppsEditorPage } from "./pages/AppsEditorPage";
@@ -8,9 +9,13 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { DomoticsPage } from "./pages/DomoticsPage";
 import { FixturesPage } from "./pages/FixturesPage";
 import { MobileRemotePage } from "./pages/MobileRemotePage";
+import { PresencePage } from "./pages/PresencePage";
+import { RadioAmbientPage } from "./pages/RadioAmbientPage";
 import { ScenesSchedulesPage } from "./pages/ScenesSchedulesPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SharePage } from "./pages/SharePage";
 import { VoiceAiPage } from "./pages/VoiceAiPage";
+import { ambientAudioEngine } from "./services/ambientAudio";
 import { api, connectRealtimeSocket } from "./services/api";
 import type {
   AuthStatus,
@@ -20,6 +25,7 @@ import type {
   LauncherAppPayload,
   NavSection,
   OllamaSuggestion,
+  RadioPlaybackState,
   SystemOverview,
 } from "./types/api";
 
@@ -51,6 +57,8 @@ export function App() {
   const [dataDir, setDataDir] = useState<string>("");
   const [backendConnected, setBackendConnected] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [shareVersion, setShareVersion] = useState(0);
+  const [radioState, setRadioState] = useState<RadioPlaybackState | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingApp, setEditingApp] = useState<LauncherApp | null>(null);
@@ -117,6 +125,13 @@ export function App() {
       setFixtures(fixturesRes.fixtures);
       setDataDir(cfgRes.data_dir);
       setBackendConnected(true);
+      api
+        .getRadioStatus()
+        .then((r) => {
+          setRadioState(r.state);
+          ambientAudioEngine.syncFromServerState(r.state);
+        })
+        .catch(() => {});
 
       // Solo consultar el endpoint del lanzador si el fixture está activo (evita 503 cuando se desactiva)
       const launcherEnabled = fixturesRes.fixtures.some(
@@ -141,6 +156,28 @@ export function App() {
       (event, payload) => {
         if (event === "connected" && payload && typeof payload === "object") {
           setOverview(payload as SystemOverview);
+        } else if (event === "radio_state" && payload && typeof payload === "object") {
+          const rs = payload as RadioPlaybackState;
+          setRadioState(rs);
+          ambientAudioEngine.syncFromServerState(rs);
+        } else if (event === "share_updated" && payload && typeof payload === "object") {
+          setShareVersion((v) => v + 1);
+          const sp = payload as { action?: string; item?: { sender_name?: string; target_name?: string; kind?: string; original_name?: string } };
+          if (sp.action === "created" && sp.item) {
+            const myName = (() => {
+              try {
+                return (window.localStorage.getItem("sitges_share_device_name") || "Sitges PC").trim().toLowerCase();
+              } catch {
+                return "sitges pc";
+              }
+            })();
+            const sender = (sp.item.sender_name || "").trim();
+            const target = (sp.item.target_name || "Todos").trim();
+            if (sender.toLowerCase() !== myName && (target.toLowerCase() === myName || target.toLowerCase() === "todos")) {
+              const label = sp.item.kind === "file" ? sp.item.original_name || "un archivo" : "una nota";
+              showNotice(`${sender || "Otro equipo"} compartió ${label}`);
+            }
+          }
         } else if (event === "model_download" && payload && typeof payload === "object") {
           const p = payload as { model_id?: string; status?: string; progress?: number; error?: string | null };
           if (p.model_id) {
@@ -466,7 +503,19 @@ export function App() {
         onNotice={showNotice}
       />
 
-      <main className="relative flex-1 overflow-y-auto p-6">
+      <main className="relative flex-1 overflow-y-auto px-5 py-4 xl:p-6">
+        <div className="mx-auto mb-4 max-w-[1440px]">
+          <PersistentHeader
+            overview={overview}
+            compact={section !== "dashboard"}
+            onToggleVoiceListening={handleToggleVoiceListening}
+            onPushToTalk={handlePushToTalkFromDashboard}
+            onToggleMicMute={handleToggleMicMute}
+            onGoToSettings={() => setSection("settings")}
+            onGoToVoice={() => setSection("voice_ai")}
+            onNotice={showNotice}
+          />
+        </div>
         {section === "dashboard" && (
           <DashboardPage
             overview={overview}
@@ -490,6 +539,12 @@ export function App() {
             onGoToVoice={() => setSection("voice_ai")}
             onGoToDomotica={() => setSection("domotica")}
             onGoToScenes={() => setSection("scenes")}
+            onGoToRadio={() => setSection("radio")}
+            radioState={radioState}
+            onRadioStateChange={(st) => {
+              setRadioState(st);
+              ambientAudioEngine.syncFromServerState(st);
+            }}
             onNotice={showNotice}
           />
         )}
@@ -536,6 +591,19 @@ export function App() {
           <ScenesSchedulesPage onNotice={showNotice} onRefreshGlobal={refreshAll} />
         )}
 
+        {section === "presence" && <PresencePage onNotice={showNotice} />}
+
+        {section === "radio" && (
+          <RadioAmbientPage
+            radioState={radioState}
+            onRadioStateChange={(st) => {
+              setRadioState(st);
+              ambientAudioEngine.syncFromServerState(st);
+            }}
+            onNotice={showNotice}
+          />
+        )}
+
         {section === "voice_ai" && (
           <VoiceAiPage
             voiceStatus={overview?.voice ?? null}
@@ -546,6 +614,8 @@ export function App() {
         )}
 
         {section === "remote" && <MobileRemotePage onNotice={showNotice} />}
+
+        {section === "share" && <SharePage shareVersion={shareVersion} onNotice={showNotice} />}
 
         {/* Toast de estado */}
         {notice && (
